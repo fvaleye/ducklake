@@ -3622,6 +3622,12 @@ vector<DuckLakeCompactionFileEntry> DuckLakeMetadataManager::GetFilesForCompacti
 		if (!options.older_than.IsNull()) {
 			file_filter_clause += " AND data.begin_snapshot < " + first_snapshot_at(options.older_than);
 		}
+		// select the candidate rows once, so that only their partition values are aggregated
+		candidate_files_cte = StringUtil::Format("candidate_files AS (SELECT * FROM %s WHERE data.table_id=%d %s),",
+		                                         data_file_source, table_id.index, file_filter_clause);
+		data_file_source = "candidate_files data";
+		partition_value_filter += " AND data_file_id IN (SELECT data_file_id FROM candidate_files)";
+		file_filter_clause.clear();
 	} else if (type == CompactionType::REWRITE_DELETES) {
 		// Load inlined row IDs before selecting rewrite candidates.
 		inlined_deletions = ReadInlinedFileDeletions(table_id, snapshot);

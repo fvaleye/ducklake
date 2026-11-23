@@ -88,7 +88,7 @@ query II
 SELECT CASE WHEN counted THEN reads ELSE 1 END, CASE WHEN counted THEN lists ELSE 1 END
 FROM (SELECT (SELECT catalog_type FROM ducklake_settings('dl')) IN ('duckdb', 'sqlite', 'postgres') AS counted,
              count(*) FILTER (WHERE query LIKE '%GROUP BY table_id HAVING%') AS reads,
-             count(*) FILTER (WHERE query LIKE '%snapshot_ranges AS%' AND query NOT LIKE '%candidate_files%') AS lists
+             count(*) FILTER (WHERE query LIKE '%ducklake_file_partition_value%candidate_files%') AS lists
       FROM duckdb_logs_parsed('DuckLakeMetadata'))
 ----
 1	1
