@@ -1,5 +1,5 @@
 # name: test/sql/metadata/view_load_error.test
-# description: A failure to load the views of the catalog reports the view query
+# description: A failure to load the views of the catalog reports the catalog query
 # group: [metadata]
 
 require ducklake
@@ -26,4 +26,4 @@ ATTACH 'ducklake:{TEST_DIR}/view_load_error.db' AS lake (DATA_PATH '{DATA_PATH}/
 statement error
 SELECT * FROM lake.t
 ----
-Failed to get view information from DuckLake
+Failed to get catalog information from DuckLake

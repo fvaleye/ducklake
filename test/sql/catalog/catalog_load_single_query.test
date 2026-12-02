@@ -1,0 +1,97 @@
+# name: test/sql/catalog/catalog_load_single_query.test
+# description: The catalog of a snapshot is loaded with one metadata query, which Postgres catalogs run remotely
+# group: [catalog]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/catalog_load_single_query')
+
+statement ok
+CREATE SCHEMA ducklake.s1
+
+statement ok
+CREATE TABLE ducklake.s1.t (i INTEGER, st STRUCT(a INTEGER, l VARCHAR[]), d DATE)
+
+statement ok
+ALTER TABLE ducklake.s1.t SET PARTITIONED BY (d)
+
+statement ok
+ALTER TABLE ducklake.s1.t SET SORTED BY (i DESC)
+
+statement ok
+COMMENT ON TABLE ducklake.s1.t IS 'table comment'
+
+statement ok
+COMMENT ON COLUMN ducklake.s1.t.i IS 'column comment'
+
+statement ok
+INSERT INTO ducklake.s1.t VALUES (1, {'a': 2, 'l': ['x']}, DATE '2024-01-01')
+
+statement ok
+CREATE VIEW ducklake.s1.v AS SELECT i FROM ducklake.s1.t
+
+statement ok
+COMMENT ON VIEW ducklake.s1.v IS 'view comment'
+
+statement ok
+CREATE MACRO ducklake.s1.m(a, b := 2) AS a + b
+
+statement ok
+DETACH ducklake
+
+statement ok
+CALL enable_logging(level = 'debug', storage = 'memory')
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/catalog_load_single_query')
+
+query IIII
+SELECT *, ducklake.s1.m(i) FROM ducklake.s1.t
+----
+1	{'a': 2, 'l': [x]}	2024-01-01	3
+
+query II
+SELECT table_name, comment FROM duckdb_tables() WHERE database_name = 'ducklake'
+----
+t	table comment
+
+query III
+SELECT table_name, column_name, comment FROM duckdb_columns() WHERE database_name = 'ducklake' ORDER BY ALL
+----
+t	d	NULL
+t	i	column comment
+t	st	NULL
+v	i	NULL
+
+query II
+SELECT view_name, comment FROM duckdb_views() WHERE database_name = 'ducklake'
+----
+v	view comment
+
+statement ok
+USE ducklake
+
+# every catalog load reads all of its metadata tables in one query
+query II
+SELECT count(*) > 0,
+	count(*) FILTER (WHERE query NOT LIKE '%ducklake_schema%ducklake_column_tag%ducklake_sort_expression%')
+FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE query LIKE '%ducklake_sort_expression%'
+----
+true	0
+
+# a Postgres catalog sends each load as one statement
+query I
+SELECT CASE WHEN (SELECT catalog_type FROM settings()) = 'postgres' THEN
+	(SELECT count(*) FROM duckdb_logs WHERE type = 'PostgresQueryLog'
+	     AND regexp_matches(message, 'ducklake_(sort_expression|macro_parameters|partition_column)')) =
+	(SELECT count(*) FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE query LIKE '%ducklake_sort_expression%')
+	ELSE true END
+----
+true

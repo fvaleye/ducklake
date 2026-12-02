@@ -53,7 +53,7 @@ x
 
 # the load at the older snapshot, the filters of the load at the head hold for every row and are optimized away
 statement ok
-SET VARIABLE catalog_query = (SELECT query FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE query LIKE '%column_tags%'
+SET VARIABLE catalog_query = (SELECT query FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE query LIKE '%column_tag%'
     AND (query LIKE '%begin_snapshot <= ' || getvariable('with_x') || '%'
         OR query LIKE '%' || getvariable('with_x') || ' >= tag.begin_snapshot%') LIMIT 1)
 

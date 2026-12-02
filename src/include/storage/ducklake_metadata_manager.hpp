@@ -493,6 +493,9 @@ public:
 
 	//! Get the catalog information for a specific snapshot
 	virtual DuckLakeCatalogInfo GetCatalogForSnapshot(DuckLakeSnapshot snapshot);
+	//! One query that returns every catalog entry of the snapshot as a row tagged with its kind
+	static string CatalogForSnapshotQuery(bool supports_v1_1_metadata, bool row_visibility);
+	virtual string GetCatalogForSnapshotQuery(DuckLakeSnapshot snapshot) const;
 	//! Transaction-free build of the catalog snapshot. Caller supplies a snapshot-aware query
 	//! executor (responsible for `{METADATA_CATALOG}` / `{SNAPSHOT_ID}` substitution) plus the
 	//! data path and separator used for resolving stored relative paths.
@@ -1029,18 +1032,6 @@ protected:
 	                                     vector<idx_t> &runtime_filter_stats_columns,
 	                                     FileListType file_list_type = FileListType::SCAN,
 	                                     const string &metadata_table_prefix = "{METADATA_CATALOG}");
-
-	//! Wrap field selections with list aggregation of struct objects (DBMS-specific)
-	//! For DuckDB: LIST({'key1': val1, 'key2': val2, ...})
-	//! For Postgres: jsonb_agg(jsonb_build_object('key1', val1, 'key2', val2, ...))
-	static string ListAggregation(const vector<pair<string, string>> &fields, const string &order = string());
-	//! Parse tag list from ListAggregation value
-	static vector<DuckLakeTag> LoadTags(const Value &tag_map);
-	static vector<DuckLakeViewColumnTag> LoadViewColumnTags(const Value &list);
-	//! Parse inlined data tables list from ListAggregation value
-	static vector<DuckLakeInlinedTableInfo> LoadInlinedDataTables(const Value &list);
-	//! Parse macro implementations list from ListAggregation value
-	static vector<DuckLakeMacroImplementation> LoadMacroImplementations(const Value &list);
 
 public:
 	//! Get path relative to catalog path

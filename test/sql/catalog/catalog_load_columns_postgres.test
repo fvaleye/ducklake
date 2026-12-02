@@ -1,5 +1,5 @@
 # name: test/sql/catalog/catalog_load_columns_postgres.test
-# description: Postgres catalogs receive the branch and snapshot filter of the column rows when loading the catalog
+# description: Postgres catalogs filter the column rows by branch and snapshot in Postgres when loading the catalog
 # group: [catalog]
 
 require ducklake
@@ -53,26 +53,32 @@ x
 statement ok
 USE ducklake
 
-# Every scan of ducklake_column sent to Postgres has the branch and snapshot filter of a loaded catalog
+# Every catalog load sent to Postgres filters the column rows by branch and snapshot, and so does any other scan
 query I
 SELECT CASE WHEN (SELECT catalog_type FROM settings()) = 'postgres' THEN
-	(SELECT bool_or(contains(query, printf('"branch_id" = 0 AND "begin_snapshot" <= %d', getvariable('latest'))))
-	    AND bool_or(contains(query, printf('"branch_id" = 0 AND "begin_snapshot" <= %d', getvariable('with_x'))))
-	    AND bool_and(contains(query, '"branch_id" = 0 AND "begin_snapshot" <= '))
-	 FROM (SELECT message AS query FROM duckdb_logs WHERE type = 'PostgresQueryLog') logs
-	 WHERE contains(query, '"ducklake_column" '))
+	(SELECT bool_or(contains(query, printf('ducklake_column col WHERE col.branch_id = 0 AND col.begin_snapshot <= %d',
+	                                       getvariable('latest'))))
+	    AND bool_or(contains(query, printf('ducklake_column col WHERE col.branch_id = 0 AND col.begin_snapshot <= %d',
+	                                       getvariable('with_x'))))
+	    AND NOT bool_or(contains(query, '"ducklake_column" ')
+	                    AND NOT contains(query, '"branch_id" = 0 AND "begin_snapshot" <= '))
+	 FROM (SELECT regexp_replace(message, '\s+', ' ', 'g') AS query FROM duckdb_logs WHERE type = 'PostgresQueryLog') logs
+	 WHERE contains(query, 'ducklake_column'))
 	ELSE true END
 ----
 true
 
-# Every scan of the column ends has the branch and snapshot filter as well
+# The column ends have the branch and snapshot filter as well
 query I
 SELECT CASE WHEN (SELECT catalog_type FROM settings()) = 'postgres' THEN
-	(SELECT bool_or(contains(query, printf('"branch_id" = 0 AND "end_snapshot" <= %d', getvariable('latest'))))
-	    AND bool_or(contains(query, printf('"branch_id" = 0 AND "end_snapshot" <= %d', getvariable('with_x'))))
-	    AND bool_and(contains(query, '"branch_id" = 0 AND "end_snapshot" <= '))
-	 FROM (SELECT message AS query FROM duckdb_logs WHERE type = 'PostgresQueryLog') logs
-	 WHERE contains(query, '"ducklake_column_visibility" '))
+	(SELECT bool_or(contains(query, printf('vis.row_snapshot = col.begin_snapshot AND vis.branch_id = 0 ' ||
+	                                       'AND vis.end_snapshot <= %d)', getvariable('latest'))))
+	    AND bool_or(contains(query, printf('vis.row_snapshot = col.begin_snapshot AND vis.branch_id = 0 ' ||
+	                                       'AND vis.end_snapshot <= %d)', getvariable('with_x'))))
+	    AND NOT bool_or(contains(query, '"ducklake_column_visibility" ')
+	                    AND NOT contains(query, '"branch_id" = 0 AND "end_snapshot" <= '))
+	 FROM (SELECT regexp_replace(message, '\s+', ' ', 'g') AS query FROM duckdb_logs WHERE type = 'PostgresQueryLog') logs
+	 WHERE contains(query, 'ducklake_column_visibility'))
 	ELSE true END
 ----
 true

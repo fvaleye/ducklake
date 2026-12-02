@@ -578,6 +578,15 @@ string PostgresMetadataManager::GetSnapshotAndStatsAndChangesQuery(DuckLakeSnaps
 	return PostgresQuery(remote_query);
 }
 
+string PostgresMetadataManager::GetCatalogForSnapshotQuery(DuckLakeSnapshot snapshot) const {
+	// a scan of the attached catalog costs a round trip per metadata table
+	auto &catalog = transaction.GetCatalog();
+	auto remote_query = CatalogForSnapshotQuery(catalog.SupportsV1_1Metadata(), catalog.SupportsRowVisibility());
+	SubstituteCatalogPlaceholders(remote_query, SQLQuotedIdentifier::ToString(catalog.MetadataSchemaName()));
+	SubstituteSnapshotPlaceholders(snapshot, remote_query);
+	return PostgresQuery(remote_query);
+}
+
 bool PostgresMetadataManager::MaterializeStatsCTEs() const {
 	// Postgres misplans several inlined stats joins and rescans the stats for every surviving file
 	return true;

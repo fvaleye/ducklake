@@ -258,15 +258,6 @@ static string ReadPathOrParent(const QueryResultRow &row, idx_t col, const strin
 	return DuckLakeMetadataManager::FromRelativePath(ReadPath(row, col), parent_path, separator);
 }
 
-string DuckLakeMetadataManager::ListAggregation(const vector<pair<string, string>> &fields, const string &order) {
-	// DuckDB syntax: LIST({'key1': val1, 'key2': val2, ...})
-	auto fields_part = StringUtil::Join(fields, fields.size(), ", ", [](const pair<string, string> &entry) {
-		return "'" + entry.first + "': " + entry.second;
-	});
-	auto order_part = order.empty() ? string() : " ORDER BY " + order;
-	return "LIST({" + fields_part + "}" + order_part + ")";
-}
-
 unique_ptr<QueryResult> DuckLakeMetadataManager::AttachMetadata(const string &attach_query) {
 	auto query = attach_query;
 	SubstituteCatalogPlaceholders(query);
@@ -2054,83 +2045,6 @@ static DuckLakeColumnInfo &GetColumnByPath(vector<DuckLakeColumnInfo> &columns, 
 	return result.get();
 }
 
-vector<DuckLakeTag> DuckLakeMetadataManager::LoadTags(const Value &tag_map) {
-	vector<DuckLakeTag> result;
-	for (auto &tag : ListValue::GetChildren(tag_map)) {
-		auto &struct_children = StructValue::GetChildren(tag);
-		if (struct_children[1].IsNull()) {
-			continue;
-		}
-		DuckLakeTag tag_info;
-		tag_info.key = struct_children[0].ToString();
-		tag_info.value = struct_children[1].ToString();
-		result.push_back(std::move(tag_info));
-	}
-	return result;
-}
-
-vector<DuckLakeViewColumnTag> DuckLakeMetadataManager::LoadViewColumnTags(const Value &list) {
-	vector<DuckLakeViewColumnTag> result;
-	if (list.IsNull()) {
-		// LCOV_EXCL_START
-		return result;
-		// LCOV_EXCL_STOP
-	}
-	for (auto &val : ListValue::GetChildren(list)) {
-		auto &struct_children = StructValue::GetChildren(val);
-		DuckLakeViewColumnTag tag;
-		tag.column_name = struct_children[0].GetValue<Identifier>();
-		tag.key = struct_children[1].ToString();
-		if (struct_children.size() > 2) {
-			tag.value = struct_children[2].IsNull() ? Value() : struct_children[2];
-		} else {
-			// LCOV_EXCL_START
-			tag.value = Value();
-			// LCOV_EXCL_STOP
-		}
-		result.push_back(std::move(tag));
-	}
-	return result;
-}
-
-vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::LoadInlinedDataTables(const Value &list) {
-	vector<DuckLakeInlinedTableInfo> result;
-	for (auto &val : ListValue::GetChildren(list)) {
-		auto &struct_children = StructValue::GetChildren(val);
-		DuckLakeInlinedTableInfo inlined_data_table;
-		inlined_data_table.table_name = struct_children[0].GetValue<Identifier>();
-		inlined_data_table.schema_version = struct_children[1].GetValue<idx_t>();
-		result.push_back(std::move(inlined_data_table));
-	}
-	return result;
-}
-
-vector<DuckLakeMacroImplementation> DuckLakeMetadataManager::LoadMacroImplementations(const Value &list) {
-	vector<DuckLakeMacroImplementation> result;
-	for (auto &val : ListValue::GetChildren(list)) {
-		auto &struct_children = StructValue::GetChildren(val);
-		DuckLakeMacroImplementation impl_info;
-		impl_info.dialect = StringValue::Get(struct_children[0]);
-		impl_info.sql = StringValue::Get(struct_children[1]);
-		impl_info.type = StringValue::Get(struct_children[2]);
-		auto param_list = struct_children[3].GetValue<Value>();
-		if (!param_list.IsNull()) {
-			for (auto &param_value : ListValue::GetChildren(param_list)) {
-				auto &param_struct_children = StructValue::GetChildren(param_value);
-				DuckLakeMacroParameters param;
-				param.parameter_name = param_struct_children[0].GetValue<Identifier>();
-				param.parameter_type = StringValue::Get(param_struct_children[1]);
-				param.default_value = StringValue::Get(param_struct_children[2]);
-				param.default_value_type = StringValue::Get(param_struct_children[3]);
-				impl_info.parameters.push_back(std::move(param));
-			}
-		}
-
-		result.push_back(std::move(impl_info));
-	}
-	return result;
-}
-
 idx_t DuckLakeMetadataManager::GetBeginSnapshotForTable(TableIndex table_id) {
 	string query = R"(
 SELECT begin_snapshot
@@ -2430,368 +2344,485 @@ identifier_set_t DuckLakeMetadataManager::GetInlinedTableNames(TableIndex table_
 	return table_names;
 }
 
+namespace {
+
+//! The kind of a row of the catalog query, rows are loaded in this order
+enum class CatalogRowKind : uint8_t {
+	SCHEMA,
+	TABLE,
+	COLUMN,
+	INLINED_DATA_TABLE,
+	VIEW,
+	TAG,
+	COLUMN_TAG,
+	VIEW_COLUMN_TAG,
+	MACRO,
+	MACRO_IMPL,
+	MACRO_PARAMETER,
+	PARTITION,
+	SORT
+};
+
+//! The columns of the catalog query, whose meaning depends on the kind of the row
+struct CatalogColumn {
+	//! a path is in TEXT_2 so that FLAG holds its path_is_relative
+	enum : idx_t { KIND, ID_0, ID_1, ID_2, ID_3, TEXT_0, TEXT_1, TEXT_2, FLAG, TEXT_3, TEXT_4 };
+};
+
+//! One arm of the catalog query, an empty field is NULL
+struct CatalogQueryArm {
+	CatalogRowKind kind;
+	vector<string> ids;
+	vector<string> texts;
+	string flag;
+	string from;
+};
+
+struct CatalogLoadState {
+	DuckLakeCatalogInfo catalog;
+	unordered_map<idx_t, idx_t> schemas;
+	unordered_map<idx_t, idx_t> tables;
+	unordered_map<idx_t, idx_t> views;
+	unordered_map<idx_t, idx_t> macros;
+	//! child indexes from the root column to each column, per table
+	unordered_map<idx_t, unordered_map<idx_t, vector<idx_t>>> column_paths;
+	//! the index of each (macro, impl) in the implementations of its macro
+	map<pair<idx_t, idx_t>, idx_t> macro_impls;
+};
+
+} // namespace
+
+static string CatalogField(const vector<string> &fields, idx_t index, const string &type) {
+	if (index >= fields.size() || fields[index].empty()) {
+		// explicit types let Postgres resolve the UNION
+		return "CAST(NULL AS " + type + ")";
+	}
+	return fields[index];
+}
+
+static string CatalogArmSql(const CatalogQueryArm &arm) {
+	vector<string> columns {to_string(static_cast<idx_t>(arm.kind)) + " AS kind"};
+	for (idx_t i = 0; i < 4; i++) {
+		columns.push_back(CatalogField(arm.ids, i, "BIGINT") + " AS id_" + to_string(i));
+	}
+	for (idx_t i = 0; i < 5; i++) {
+		if (i == 3) {
+			columns.push_back(CatalogField({arm.flag}, 0, "BOOLEAN") + " AS flag");
+		}
+		columns.push_back(CatalogField(arm.texts, i, "VARCHAR") + " AS text_" + to_string(i));
+	}
+	return "SELECT " + StringUtil::Join(columns, ", ") + "\nFROM " + arm.from;
+}
+
+static string LiveAtSnapshot(bool row_visibility, const string &alias, const string &kind) {
+	return LiveRowFilter(
+	    row_visibility, alias, kind,
+	    StringUtil::Format("{SNAPSHOT_ID} >= %s.begin_snapshot AND ({SNAPSHOT_ID} < %s.end_snapshot OR "
+	                       "%s.end_snapshot IS NULL)",
+	                       alias, alias, alias));
+}
+
+string DuckLakeMetadataManager::CatalogForSnapshotQuery(bool supports_v1_1_metadata, bool row_visibility) {
+	// plain SQL that DuckDB and Postgres both run, so a Postgres catalog loads in one statement
+	vector<CatalogQueryArm> arms {
+	    {CatalogRowKind::SCHEMA,
+	     {"schema_id", supports_v1_1_metadata ? "parent_schema_id" : ""},
+	     {"CAST(schema_uuid AS VARCHAR)", "schema_name", "path"},
+	     "path_is_relative",
+	     "{METADATA_CATALOG}.ducklake_schema sch WHERE " + LiveAtSnapshot(row_visibility, "sch", "schema")},
+	    {CatalogRowKind::TABLE,
+	     {"table_id", "schema_id"},
+	     {"CAST(table_uuid AS VARCHAR)", "table_name", "path"},
+	     "path_is_relative",
+	     "{METADATA_CATALOG}.ducklake_table tbl WHERE " + LiveAtSnapshot(row_visibility, "tbl", "table")},
+	    {CatalogRowKind::COLUMN,
+	     {"table_id", "parent_column", "column_order", "column_id"},
+	     {"column_name", "column_type", "initial_default", "default_value", "default_value_type"},
+	     "nulls_allowed",
+	     "{METADATA_CATALOG}.ducklake_column col WHERE " + LiveAtSnapshot(row_visibility, "col", "column")},
+	    {CatalogRowKind::INLINED_DATA_TABLE,
+	     {"table_id", "schema_version"},
+	     {"table_name"},
+	     "",
+	     "{METADATA_CATALOG}.ducklake_inlined_data_tables"},
+	    {CatalogRowKind::VIEW,
+	     {"view_id", "schema_id"},
+	     {"CAST(view_uuid AS VARCHAR)", "view_name", "dialect", "sql", "column_aliases"},
+	     "",
+	     "{METADATA_CATALOG}.ducklake_view view WHERE " + LiveAtSnapshot(row_visibility, "view", "view")},
+	    {CatalogRowKind::TAG,
+	     {"object_id"},
+	     {"key", "value"},
+	     "",
+	     "{METADATA_CATALOG}.ducklake_tag tag WHERE " + LiveAtSnapshot(row_visibility, "tag", "tag")},
+	    {CatalogRowKind::COLUMN_TAG,
+	     {"table_id", "column_id"},
+	     {"key", "value"},
+	     "",
+	     "{METADATA_CATALOG}.ducklake_column_tag col_tag WHERE " +
+	         LiveAtSnapshot(row_visibility, "col_tag", "column_tag")},
+	    {CatalogRowKind::MACRO,
+	     {"macro_id", "schema_id"},
+	     {"macro_name"},
+	     "",
+	     "{METADATA_CATALOG}.ducklake_macro macro WHERE " + LiveAtSnapshot(row_visibility, "macro", "macro")},
+	    {CatalogRowKind::MACRO_IMPL,
+	     {"macro_id", "impl_id"},
+	     {"dialect", "sql", "type"},
+	     "",
+	     "{METADATA_CATALOG}.ducklake_macro_impl"},
+	    {CatalogRowKind::MACRO_PARAMETER,
+	     {"macro_id", "impl_id", "column_id"},
+	     {"parameter_name", "parameter_type", "default_value", "default_value_type"},
+	     "",
+	     "{METADATA_CATALOG}.ducklake_macro_parameters"},
+	    {CatalogRowKind::PARTITION,
+	     {"part.table_id", "partition_id", "partition_key_index", "column_id"},
+	     {"transform"},
+	     "",
+	     "{METADATA_CATALOG}.ducklake_partition_info part JOIN {METADATA_CATALOG}.ducklake_partition_column part_col "
+	     "USING (partition_id) WHERE " +
+	         LiveAtSnapshot(row_visibility, "part", "partition")},
+	    {CatalogRowKind::SORT,
+	     {"sort.table_id", "sort_id", "sort_key_index"},
+	     {"expression", "dialect", "sort_direction", "null_order"},
+	     "",
+	     "{METADATA_CATALOG}.ducklake_sort_info sort JOIN {METADATA_CATALOG}.ducklake_sort_expression sort_expr "
+	     "USING (sort_id) WHERE " +
+	         LiveAtSnapshot(row_visibility, "sort", "sort")}};
+	if (supports_v1_1_metadata) {
+		arms.push_back({CatalogRowKind::VIEW_COLUMN_TAG,
+		                {"view_id"},
+		                {"column_name", "key", "value"},
+		                "",
+		                "{METADATA_CATALOG}.ducklake_view_column_tag vct WHERE " +
+		                    LiveAtSnapshot(row_visibility, "vct", "view_column_tag")});
+	}
+	vector<string> arm_queries;
+	for (auto &arm : arms) {
+		arm_queries.push_back(CatalogArmSql(arm));
+	}
+	// parents come before their children, columns in the order of the table
+	return "\n" + StringUtil::Join(arm_queries, "\nUNION ALL\n") +
+	       "\nORDER BY kind ASC, id_0 ASC, id_1 ASC NULLS FIRST, id_2 ASC, id_3 ASC\n";
+}
+
+string DuckLakeMetadataManager::GetCatalogForSnapshotQuery(DuckLakeSnapshot) const {
+	auto &ducklake_catalog = transaction.GetCatalog();
+	return CatalogForSnapshotQuery(ducklake_catalog.SupportsV1_1Metadata(), ducklake_catalog.SupportsRowVisibility());
+}
+
+static optional_ptr<DuckLakeTableInfo> FindCatalogTable(CatalogLoadState &state, const QueryResultRow &row) {
+	auto entry = state.tables.find(row.GetValue<idx_t>(CatalogColumn::ID_0));
+	if (entry == state.tables.end()) {
+		return nullptr;
+	}
+	return &state.catalog.tables[entry->second];
+}
+
+static optional_ptr<DuckLakeViewInfo> FindCatalogView(CatalogLoadState &state, const QueryResultRow &row) {
+	auto entry = state.views.find(row.GetValue<idx_t>(CatalogColumn::ID_0));
+	if (entry == state.views.end()) {
+		return nullptr;
+	}
+	return &state.catalog.views[entry->second];
+}
+
+static void LoadCatalogSchema(CatalogLoadState &state, const QueryResultRow &row, const string &base_data_path,
+                              const string &separator) {
+	DuckLakeSchemaInfo schema;
+	schema.id = SchemaIndex(row.GetValue<uint64_t>(CatalogColumn::ID_0));
+	if (!row.IsNull(CatalogColumn::ID_1)) {
+		schema.parent_id = SchemaIndex(row.GetValue<uint64_t>(CatalogColumn::ID_1));
+	}
+	schema.uuid = row.GetValue<string>(CatalogColumn::TEXT_0);
+	schema.name = row.GetValue<Identifier>(CatalogColumn::TEXT_1);
+	schema.path = ReadPathOrParent(row, CatalogColumn::TEXT_2, base_data_path, separator);
+	state.schemas[schema.id.index] = state.catalog.schemas.size();
+	state.catalog.schemas.push_back(std::move(schema));
+}
+
+static void LoadCatalogTable(CatalogLoadState &state, const QueryResultRow &row, const string &separator) {
+	DuckLakeTableInfo table_info;
+	table_info.id = TableIndex(row.GetValue<uint64_t>(CatalogColumn::ID_0));
+	table_info.schema_id = SchemaIndex(row.GetValue<uint64_t>(CatalogColumn::ID_1));
+	table_info.uuid = row.GetValue<string>(CatalogColumn::TEXT_0);
+	table_info.name = row.GetValue<Identifier>(CatalogColumn::TEXT_1);
+	auto schema_entry = state.schemas.find(table_info.schema_id.index);
+	if (schema_entry == state.schemas.end()) {
+		throw InvalidInputException(
+		    "Failed to load DuckLake - table with id %d references schema id %d that does not exist",
+		    table_info.id.index, table_info.schema_id.index);
+	}
+	auto &schema = state.catalog.schemas[schema_entry->second];
+	table_info.path = ReadPathOrParent(row, CatalogColumn::TEXT_2, schema.path, separator);
+	state.tables[table_info.id.index] = state.catalog.tables.size();
+	state.catalog.tables.push_back(std::move(table_info));
+}
+
+static void LoadCatalogColumn(CatalogLoadState &state, const QueryResultRow &row) {
+	auto table = FindCatalogTable(state, row);
+	if (!table) {
+		return;
+	}
+	DuckLakeColumnInfo column_info;
+	column_info.id = FieldIndex(row.GetValue<uint64_t>(CatalogColumn::ID_3));
+	column_info.name = row.GetValue<Identifier>(CatalogColumn::TEXT_0);
+	column_info.type = row.GetValue<string>(CatalogColumn::TEXT_1);
+	if (!row.IsNull(CatalogColumn::TEXT_2)) {
+		column_info.initial_default = Value(row.GetValue<string>(CatalogColumn::TEXT_2));
+	}
+	if (!row.IsNull(CatalogColumn::TEXT_3)) {
+		auto value = row.GetValue<string>(CatalogColumn::TEXT_3);
+		column_info.default_value = value == "NULL" ? Value() : Value(value);
+	}
+	if (!row.IsNull(CatalogColumn::TEXT_4)) {
+		column_info.default_value_type = row.GetValue<string>(CatalogColumn::TEXT_4);
+	}
+	column_info.nulls_allowed = row.GetValue<bool>(CatalogColumn::FLAG);
+
+	auto &column_paths = state.column_paths[table->id.index];
+	vector<idx_t> column_path;
+	if (row.IsNull(CatalogColumn::ID_1)) {
+		column_path.push_back(table->columns.size());
+		column_paths.emplace(column_info.id.index, std::move(column_path));
+		table->columns.push_back(std::move(column_info));
+		return;
+	}
+	auto parent_path = column_paths.find(row.GetValue<idx_t>(CatalogColumn::ID_1));
+	if (parent_path == column_paths.end()) {
+		throw InvalidInputException("Failed to load DuckLake - Could not find parent column for column %s",
+		                            column_info.name);
+	}
+	auto &parent = GetColumnByPath(table->columns, parent_path->second);
+	column_path = parent_path->second;
+	column_path.push_back(parent.children.size());
+	column_paths.emplace(column_info.id.index, std::move(column_path));
+	parent.children.push_back(std::move(column_info));
+}
+
+static void LoadCatalogInlinedDataTable(CatalogLoadState &state, const QueryResultRow &row) {
+	auto table = FindCatalogTable(state, row);
+	if (!table) {
+		return;
+	}
+	DuckLakeInlinedTableInfo inlined_data_table;
+	inlined_data_table.table_name = row.GetValue<Identifier>(CatalogColumn::TEXT_0);
+	inlined_data_table.schema_version = row.GetValue<idx_t>(CatalogColumn::ID_1);
+	table->inlined_data_tables.push_back(std::move(inlined_data_table));
+}
+
+static void LoadCatalogView(CatalogLoadState &state, const QueryResultRow &row) {
+	DuckLakeViewInfo view_info;
+	view_info.id = TableIndex(row.GetValue<uint64_t>(CatalogColumn::ID_0));
+	view_info.schema_id = SchemaIndex(row.GetValue<uint64_t>(CatalogColumn::ID_1));
+	view_info.uuid = row.GetValue<string>(CatalogColumn::TEXT_0);
+	view_info.name = row.GetValue<Identifier>(CatalogColumn::TEXT_1);
+	view_info.dialect = row.GetValue<string>(CatalogColumn::TEXT_2);
+	view_info.sql = row.GetValue<string>(CatalogColumn::TEXT_3);
+	if (!row.IsNull(CatalogColumn::TEXT_4)) {
+		view_info.column_aliases =
+		    StringsToIdentifiers(DuckLakeUtil::ParseQuotedList(row.GetValue<string>(CatalogColumn::TEXT_4)));
+	}
+	state.views[view_info.id.index] = state.catalog.views.size();
+	state.catalog.views.push_back(std::move(view_info));
+}
+
+static void LoadCatalogTag(CatalogLoadState &state, const QueryResultRow &row) {
+	if (row.IsNull(CatalogColumn::TEXT_1)) {
+		return;
+	}
+	DuckLakeTag tag;
+	tag.key = row.GetValue<string>(CatalogColumn::TEXT_0);
+	tag.value = row.GetValue<string>(CatalogColumn::TEXT_1);
+	// tables and views share their ids
+	auto table = FindCatalogTable(state, row);
+	if (table) {
+		table->tags.push_back(std::move(tag));
+		return;
+	}
+	auto view = FindCatalogView(state, row);
+	if (view) {
+		view->tags.push_back(std::move(tag));
+	}
+}
+
+static void LoadCatalogColumnTag(CatalogLoadState &state, const QueryResultRow &row) {
+	auto table = FindCatalogTable(state, row);
+	if (!table || row.IsNull(CatalogColumn::TEXT_1)) {
+		return;
+	}
+	auto &column_paths = state.column_paths[table->id.index];
+	auto column_path = column_paths.find(row.GetValue<idx_t>(CatalogColumn::ID_1));
+	if (column_path == column_paths.end()) {
+		return;
+	}
+	DuckLakeTag tag;
+	tag.key = row.GetValue<string>(CatalogColumn::TEXT_0);
+	tag.value = row.GetValue<string>(CatalogColumn::TEXT_1);
+	GetColumnByPath(table->columns, column_path->second).tags.push_back(std::move(tag));
+}
+
+static void LoadCatalogViewColumnTag(CatalogLoadState &state, const QueryResultRow &row) {
+	auto view = FindCatalogView(state, row);
+	if (!view) {
+		return;
+	}
+	DuckLakeViewColumnTag tag;
+	tag.column_name = row.GetValue<Identifier>(CatalogColumn::TEXT_0);
+	tag.key = row.GetValue<string>(CatalogColumn::TEXT_1);
+	tag.value = row.IsNull(CatalogColumn::TEXT_2) ? Value() : Value(row.GetValue<string>(CatalogColumn::TEXT_2));
+	view->column_tags.push_back(std::move(tag));
+}
+
+static void LoadCatalogMacro(CatalogLoadState &state, const QueryResultRow &row) {
+	DuckLakeMacroInfo macro_info;
+	macro_info.macro_id = MacroIndex(row.GetValue<uint64_t>(CatalogColumn::ID_0));
+	macro_info.schema_id = SchemaIndex(row.GetValue<uint64_t>(CatalogColumn::ID_1));
+	macro_info.macro_name = row.GetValue<Identifier>(CatalogColumn::TEXT_0);
+	state.macros[macro_info.macro_id.index] = state.catalog.macros.size();
+	state.catalog.macros.push_back(std::move(macro_info));
+}
+
+static void LoadCatalogMacroImpl(CatalogLoadState &state, const QueryResultRow &row) {
+	auto macro_id = row.GetValue<idx_t>(CatalogColumn::ID_0);
+	auto macro_entry = state.macros.find(macro_id);
+	if (macro_entry == state.macros.end()) {
+		return;
+	}
+	auto &macro = state.catalog.macros[macro_entry->second];
+	DuckLakeMacroImplementation impl_info;
+	impl_info.dialect = row.GetValue<string>(CatalogColumn::TEXT_0);
+	impl_info.sql = row.GetValue<string>(CatalogColumn::TEXT_1);
+	impl_info.type = row.GetValue<string>(CatalogColumn::TEXT_2);
+	state.macro_impls[make_pair(macro_id, row.GetValue<idx_t>(CatalogColumn::ID_1))] = macro.implementations.size();
+	macro.implementations.push_back(std::move(impl_info));
+}
+
+static void LoadCatalogMacroParameter(CatalogLoadState &state, const QueryResultRow &row) {
+	auto macro_id = row.GetValue<idx_t>(CatalogColumn::ID_0);
+	auto impl_entry = state.macro_impls.find(make_pair(macro_id, row.GetValue<idx_t>(CatalogColumn::ID_1)));
+	if (impl_entry == state.macro_impls.end()) {
+		return;
+	}
+	auto &macro = state.catalog.macros[state.macros[macro_id]];
+	DuckLakeMacroParameters param;
+	param.parameter_name = row.GetValue<Identifier>(CatalogColumn::TEXT_0);
+	param.parameter_type = row.GetValue<string>(CatalogColumn::TEXT_1);
+	param.default_value = Value(row.GetValue<string>(CatalogColumn::TEXT_2));
+	param.default_value_type = row.GetValue<string>(CatalogColumn::TEXT_3);
+	macro.implementations[impl_entry->second].parameters.push_back(std::move(param));
+}
+
+static void LoadCatalogPartition(CatalogLoadState &state, const QueryResultRow &row) {
+	auto table_id = TableIndex(row.GetValue<uint64_t>(CatalogColumn::ID_0));
+	auto &partitions = state.catalog.partitions;
+	if (partitions.empty() || partitions.back().table_id != table_id) {
+		DuckLakePartitionInfo partition_info;
+		partition_info.id = row.GetValue<uint64_t>(CatalogColumn::ID_1);
+		partition_info.table_id = table_id;
+		partitions.push_back(std::move(partition_info));
+	}
+	DuckLakePartitionFieldInfo partition_field;
+	partition_field.partition_key_index = row.GetValue<uint64_t>(CatalogColumn::ID_2);
+	partition_field.field_id = FieldIndex(row.GetValue<uint64_t>(CatalogColumn::ID_3));
+	partition_field.transform = row.GetValue<string>(CatalogColumn::TEXT_0);
+	partitions.back().fields.push_back(std::move(partition_field));
+}
+
+static void LoadCatalogSort(CatalogLoadState &state, const QueryResultRow &row) {
+	auto table_id = TableIndex(row.GetValue<uint64_t>(CatalogColumn::ID_0));
+	auto &sorts = state.catalog.sorts;
+	if (sorts.empty() || sorts.back().table_id != table_id) {
+		DuckLakeSortInfo sort_info;
+		sort_info.id = row.GetValue<uint64_t>(CatalogColumn::ID_1);
+		sort_info.table_id = table_id;
+		sorts.push_back(std::move(sort_info));
+	}
+	DuckLakeSortFieldInfo sort_field;
+	sort_field.sort_key_index = row.GetValue<uint64_t>(CatalogColumn::ID_2);
+	sort_field.expression = row.GetValue<string>(CatalogColumn::TEXT_0);
+	sort_field.dialect = row.GetValue<string>(CatalogColumn::TEXT_1);
+	auto sort_direction = row.GetValue<string>(CatalogColumn::TEXT_2);
+	sort_field.sort_direction =
+	    StringUtil::CIEquals(sort_direction, "DESC") ? OrderType::DESCENDING : OrderType::ASCENDING;
+	auto null_order = row.GetValue<string>(CatalogColumn::TEXT_3);
+	sort_field.null_order =
+	    StringUtil::CIEquals(null_order, "NULLS_FIRST") ? OrderByNullType::NULLS_FIRST : OrderByNullType::NULLS_LAST;
+	sorts.back().fields.push_back(std::move(sort_field));
+}
+
+static DuckLakeCatalogInfo ParseCatalogForSnapshot(QueryResult &result, const string &base_data_path,
+                                                   const string &separator) {
+	result.ThrowIfError("Failed to get catalog information from DuckLake: ");
+	CatalogLoadState state;
+	for (auto &row : result) {
+		switch (static_cast<CatalogRowKind>(row.GetValue<uint8_t>(CatalogColumn::KIND))) {
+		case CatalogRowKind::SCHEMA:
+			LoadCatalogSchema(state, row, base_data_path, separator);
+			break;
+		case CatalogRowKind::TABLE:
+			LoadCatalogTable(state, row, separator);
+			break;
+		case CatalogRowKind::COLUMN:
+			LoadCatalogColumn(state, row);
+			break;
+		case CatalogRowKind::INLINED_DATA_TABLE:
+			LoadCatalogInlinedDataTable(state, row);
+			break;
+		case CatalogRowKind::VIEW:
+			LoadCatalogView(state, row);
+			break;
+		case CatalogRowKind::TAG:
+			LoadCatalogTag(state, row);
+			break;
+		case CatalogRowKind::COLUMN_TAG:
+			LoadCatalogColumnTag(state, row);
+			break;
+		case CatalogRowKind::VIEW_COLUMN_TAG:
+			LoadCatalogViewColumnTag(state, row);
+			break;
+		case CatalogRowKind::MACRO:
+			LoadCatalogMacro(state, row);
+			break;
+		case CatalogRowKind::MACRO_IMPL:
+			LoadCatalogMacroImpl(state, row);
+			break;
+		case CatalogRowKind::MACRO_PARAMETER:
+			LoadCatalogMacroParameter(state, row);
+			break;
+		case CatalogRowKind::PARTITION:
+			LoadCatalogPartition(state, row);
+			break;
+		case CatalogRowKind::SORT:
+			LoadCatalogSort(state, row);
+			break;
+		default:
+			// LCOV_EXCL_START
+			throw InternalException("Unknown row kind in the DuckLake catalog query");
+			// LCOV_EXCL_STOP
+		}
+	}
+	for (auto &table : state.catalog.tables) {
+		if (table.columns.empty()) {
+			throw InvalidInputException("Failed to load DuckLake - Table entry %s does not have any columns",
+			                            table.name);
+		}
+	}
+	return std::move(state.catalog);
+}
+
 DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnapshot snapshot) {
 	auto &ducklake_catalog = transaction.GetCatalog();
-	return BuildCatalogForSnapshot(
-	    snapshot, [this](DuckLakeSnapshot s, string q) { return Query(s, q); }, ducklake_catalog.DataPath(),
-	    ducklake_catalog.Separator(), ducklake_catalog.SupportsV1_1Metadata(),
-	    ducklake_catalog.SupportsRowVisibility());
+	auto result = Query(snapshot, GetCatalogForSnapshotQuery(snapshot));
+	return ParseCatalogForSnapshot(*result, ducklake_catalog.DataPath(), ducklake_catalog.Separator());
 }
 
 DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(
     DuckLakeSnapshot snapshot, const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
     const string &base_data_path, const string &separator, bool supports_v1_1_metadata, bool row_visibility) {
-	DuckLakeCatalogInfo catalog;
-	// load the schema information
-	string parent_schema_select = supports_v1_1_metadata ? ", parent_schema_id" : "";
-	auto result = query_executor(snapshot, StringUtil::Format(R"(
-SELECT schema_id, schema_uuid::VARCHAR, schema_name, path, path_is_relative%s
-FROM {METADATA_CATALOG}.ducklake_schema%s
-WHERE %s
-)",
-	                                                          parent_schema_select, row_visibility ? " sch" : "",
-	                                                          LiveRowFilter(row_visibility, "sch", "schema",
-	                                                                        "{SNAPSHOT_ID} >= begin_snapshot AND "
-	                                                                        "({SNAPSHOT_ID} < end_snapshot OR "
-	                                                                        "end_snapshot IS NULL)")));
-	result->ThrowIfError("Failed to get schema information from DuckLake: ");
-	map<SchemaIndex, idx_t> schema_map;
-	for (auto &row : *result) {
-		DuckLakeSchemaInfo schema;
-		schema.id = SchemaIndex(row.GetValue<uint64_t>(0));
-		schema.uuid = row.GetValue<string>(1);
-		schema.name = row.GetValue<Identifier>(2);
-		schema.path = ReadPathOrParent(row, 3, base_data_path, separator);
-		if (supports_v1_1_metadata && !row.IsNull(5)) {
-			schema.parent_id = SchemaIndex(row.GetValue<uint64_t>(5));
-		}
-		schema_map[schema.id] = catalog.schemas.size();
-		catalog.schemas.push_back(std::move(schema));
-	}
-
-	static const vector<pair<string, string>> TAG_FIELDS = {
-	    {"key", "key"},
-	    {"value", "value"},
-	};
-	static const vector<pair<string, string>> INLINED_DATA_TABLES_FIELDS = {
-	    {"name", "table_name"},
-	    {"schema_version", "schema_version"},
-	};
-	static const vector<pair<string, string>> VIEW_COLUMN_TAG_FIELDS = {
-	    {"column_name", "column_name"},
-	    {"key", "key"},
-	    {"value", "value"},
-	};
-
-	// load the table information
-	result = query_executor(
-	    snapshot, StringUtil::Format(R"(
-SELECT schema_id, tbl.table_id, table_uuid::VARCHAR, table_name,
-	(
-		SELECT %s
-		FROM {METADATA_CATALOG}.ducklake_tag tag
-		WHERE object_id=table_id AND
-		      %s
-	) AS tag,
-	(
-		SELECT %s
-		FROM {METADATA_CATALOG}.ducklake_inlined_data_tables inlined_data_tables
-		WHERE inlined_data_tables.table_id = tbl.table_id
-	) AS inlined_data_tables,
-	path, path_is_relative,
-	col.column_id, column_name, column_type, initial_default, default_value, nulls_allowed, parent_column,
-	(
-		SELECT %s
-		FROM {METADATA_CATALOG}.ducklake_column_tag col_tag
-		WHERE col_tag.table_id=tbl.table_id AND col_tag.column_id=col.column_id AND
-		      %s
-	) AS column_tags, default_value_type
-FROM {METADATA_CATALOG}.ducklake_table tbl
-LEFT JOIN (
-	SELECT *
-	FROM {METADATA_CATALOG}.ducklake_column%s
-	WHERE %s
-) col USING (table_id)
-WHERE %s
-ORDER BY table_id ASC, parent_column ASC NULLS FIRST, column_order ASC
-)",
-	                                 ListAggregation(TAG_FIELDS),
-	                                 LiveRowFilter(row_visibility, "tag", "tag",
-	                                               "{SNAPSHOT_ID} >= tag.begin_snapshot AND ({SNAPSHOT_ID} < "
-	                                               "tag.end_snapshot OR tag.end_snapshot IS NULL)"),
-	                                 ListAggregation(INLINED_DATA_TABLES_FIELDS), ListAggregation(TAG_FIELDS),
-	                                 LiveRowFilter(row_visibility, "col_tag", "column_tag",
-	                                               "{SNAPSHOT_ID} >= col_tag.begin_snapshot AND ({SNAPSHOT_ID} "
-	                                               "< col_tag.end_snapshot OR col_tag.end_snapshot IS NULL)"),
-	                                 row_visibility ? " col" : "",
-	                                 LiveRowFilter(row_visibility, "col", "column",
-	                                               "{SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < "
-	                                               "end_snapshot OR end_snapshot IS NULL)"),
-	                                 LiveRowFilter(row_visibility, "tbl", "table",
-	                                               "{SNAPSHOT_ID} >= tbl.begin_snapshot AND ({SNAPSHOT_ID} < "
-	                                               "tbl.end_snapshot OR tbl.end_snapshot IS NULL)")));
-	result->ThrowIfError("Failed to get table information from DuckLake: ");
-	const idx_t COLUMN_INDEX_START = 8;
-	auto &tables = catalog.tables;
-	// child indexes from the root column to each column, stable since children are only appended
-	unordered_map<idx_t, vector<idx_t>> column_paths;
-	for (auto &row : *result) {
-		auto table_id = TableIndex(row.GetValue<uint64_t>(1));
-
-		// check if this column belongs to the current table or not
-		if (tables.empty() || tables.back().id != table_id) {
-			// new table
-			DuckLakeTableInfo table_info;
-			table_info.id = table_id;
-			table_info.schema_id = SchemaIndex(row.GetValue<uint64_t>(0));
-			table_info.uuid = row.GetValue<string>(2);
-			table_info.name = row.GetValue<Identifier>(3);
-			if (!row.IsNull(4)) {
-				auto tags = row.GetValue<Value>(4);
-				table_info.tags = LoadTags(tags);
-			}
-			if (!row.IsNull(5)) {
-				auto inlined_data_tables = row.GetValue<Value>(5);
-				table_info.inlined_data_tables = LoadInlinedDataTables(inlined_data_tables);
-			}
-			// find the schema
-			auto schema_entry = schema_map.find(table_info.schema_id);
-			if (schema_entry == schema_map.end()) {
-				throw InvalidInputException(
-				    "Failed to load DuckLake - table with id %d references schema id %d that does not exist",
-				    table_info.id.index, table_info.schema_id.index);
-			}
-			auto &schema = catalog.schemas[schema_entry->second];
-			table_info.path = ReadPathOrParent(row, 6, schema.path, separator);
-			tables.push_back(std::move(table_info));
-			column_paths.clear();
-		}
-		auto &table_entry = tables.back();
-		if (row.GetValue<Value>(COLUMN_INDEX_START).IsNull()) {
-			throw InvalidInputException("Failed to load DuckLake - Table entry %s does not have any columns",
-			                            table_entry.name);
-		}
-		DuckLakeColumnInfo column_info;
-		column_info.id = FieldIndex(row.GetValue<uint64_t>(COLUMN_INDEX_START));
-		column_info.name = row.GetValue<Identifier>(COLUMN_INDEX_START + 1);
-		column_info.type = row.GetValue<string>(COLUMN_INDEX_START + 2);
-		if (!row.IsNull(COLUMN_INDEX_START + 3)) {
-			column_info.initial_default = Value(row.GetValue<string>(COLUMN_INDEX_START + 3));
-		}
-		if (!row.IsNull(COLUMN_INDEX_START + 4)) {
-			auto value = row.GetValue<string>(COLUMN_INDEX_START + 4);
-			if (value == "NULL") {
-				column_info.default_value = Value();
-			} else {
-				column_info.default_value = Value(value);
-			}
-		}
-		if (!row.IsNull(COLUMN_INDEX_START + 8)) {
-			column_info.default_value_type = row.GetValue<string>(COLUMN_INDEX_START + 8);
-		}
-		column_info.nulls_allowed = row.GetValue<bool>(COLUMN_INDEX_START + 5);
-		if (!row.IsNull(COLUMN_INDEX_START + 7)) {
-			auto tags = row.GetValue<Value>(COLUMN_INDEX_START + 7);
-			column_info.tags = LoadTags(tags);
-		}
-
-		vector<idx_t> column_path;
-		if (row.IsNull(COLUMN_INDEX_START + 6)) {
-			// base column - add the column to this table
-			column_path.push_back(table_entry.columns.size());
-			column_paths.emplace(column_info.id.index, std::move(column_path));
-			table_entry.columns.push_back(std::move(column_info));
-		} else {
-			auto parent_id = FieldIndex(row.GetValue<idx_t>(COLUMN_INDEX_START + 6));
-			auto parent_path = column_paths.find(parent_id.index);
-			if (parent_path == column_paths.end()) {
-				throw InvalidInputException("Failed to load DuckLake - Could not find parent column for column %s",
-				                            column_info.name);
-			}
-			auto &parent = GetColumnByPath(table_entry.columns, parent_path->second);
-			column_path = parent_path->second;
-			column_path.push_back(parent.children.size());
-			column_paths.emplace(column_info.id.index, std::move(column_path));
-			parent.children.push_back(std::move(column_info));
-		}
-	}
-	// load view information
-	auto view_column_tag_filter = LiveRowFilter(row_visibility, "vct", "view_column_tag",
-	                                            "{SNAPSHOT_ID} >= vct.begin_snapshot AND ({SNAPSHOT_ID} < "
-	                                            "vct.end_snapshot OR vct.end_snapshot IS NULL)");
-	auto view_column_tags_select =
-	    supports_v1_1_metadata ? StringUtil::Format(R"(,
-	(
-		SELECT %s
-		FROM {METADATA_CATALOG}.ducklake_view_column_tag vct
-		WHERE vct.view_id=view.view_id AND
-		      %s
-	) AS view_column_tags)",
-	                                                ListAggregation(VIEW_COLUMN_TAG_FIELDS), view_column_tag_filter)
-	                           : ",\n\tNULL AS view_column_tags";
-	result = query_executor(snapshot, StringUtil::Format(R"(
-SELECT view_id, view_uuid, schema_id, view_name, dialect, sql, column_aliases,
-	(
-		SELECT %s
-		FROM {METADATA_CATALOG}.ducklake_tag tag
-		WHERE object_id=view_id AND
-		      %s
-	) AS tag%s
-FROM {METADATA_CATALOG}.ducklake_view view
-WHERE %s
-)",
-	                                                     ListAggregation(TAG_FIELDS),
-	                                                     LiveRowFilter(row_visibility, "tag", "tag",
-	                                                                   "{SNAPSHOT_ID} >= tag.begin_snapshot AND "
-	                                                                   "({SNAPSHOT_ID} < tag.end_snapshot OR "
-	                                                                   "tag.end_snapshot IS NULL)"),
-	                                                     view_column_tags_select,
-	                                                     LiveRowFilter(row_visibility, "view", "view",
-	                                                                   "{SNAPSHOT_ID} >= begin_snapshot AND "
-	                                                                   "({SNAPSHOT_ID} < view.end_snapshot OR "
-	                                                                   "view.end_snapshot IS NULL)")));
-	result->ThrowIfError("Failed to get view information from DuckLake: ");
-	auto &views = catalog.views;
-	for (auto &row : *result) {
-		DuckLakeViewInfo view_info;
-		view_info.id = TableIndex(row.GetValue<uint64_t>(0));
-		view_info.uuid = row.GetValue<string>(1);
-		view_info.schema_id = SchemaIndex(row.GetValue<uint64_t>(2));
-		view_info.name = row.GetValue<Identifier>(3);
-		view_info.dialect = row.GetValue<string>(4);
-		view_info.sql = row.GetValue<string>(5);
-		if (!row.IsNull(6)) {
-			view_info.column_aliases = StringsToIdentifiers(DuckLakeUtil::ParseQuotedList(row.GetValue<string>(6)));
-		}
-		if (!row.IsNull(7)) {
-			auto tags = row.GetValue<Value>(7);
-			view_info.tags = LoadTags(tags);
-		}
-		if (!row.IsNull(8)) {
-			view_info.column_tags = LoadViewColumnTags(row.GetValue<Value>(8));
-		}
-		views.push_back(std::move(view_info));
-	}
-
-	static const vector<pair<string, string>> MACRO_PARAM_FIELDS = {{"parameter_name", "parameter_name"},
-	                                                                {"parameter_type", "parameter_type"},
-	                                                                {"default_value", "default_value"},
-	                                                                {"default_value_type", "default_value_type"}};
-	auto macro_param_query = StringUtil::Format(R"(
-		(
-		SELECT %s
-		FROM {METADATA_CATALOG}.ducklake_macro_parameters
-		WHERE ducklake_macro_impl.macro_id = ducklake_macro_parameters.macro_id
-		AND ducklake_macro_impl.impl_id = ducklake_macro_parameters.impl_id
-		)
-	)",
-	                                            ListAggregation(MACRO_PARAM_FIELDS, "column_id ASC"));
-	const vector<pair<string, string>> MACRO_IMPL_FIELDS = {
-	    {"dialect", "dialect"}, {"sql", "sql"}, {"type", "type"}, {"params", macro_param_query}};
-
-	// load macro information
-	result = query_executor(snapshot, StringUtil::Format(R"(
-SELECT schema_id, ducklake_macro.macro_id, macro_name, (
-		SELECT %s
-		FROM {METADATA_CATALOG}.ducklake_macro_impl
-		WHERE ducklake_macro.macro_id = ducklake_macro_impl.macro_id
-	) AS impl
-FROM {METADATA_CATALOG}.ducklake_macro
-WHERE  %s
-)",
-	                                                     ListAggregation(MACRO_IMPL_FIELDS),
-	                                                     LiveRowFilter(row_visibility, "ducklake_macro", "macro",
-	                                                                   "{SNAPSHOT_ID} >= ducklake_macro.begin_snapshot "
-	                                                                   "AND ({SNAPSHOT_ID} < "
-	                                                                   "ducklake_macro.end_snapshot OR "
-	                                                                   "ducklake_macro.end_snapshot IS NULL)")));
-	result->ThrowIfError("Failed to get macro information from DuckLake: ");
-	auto &macros = catalog.macros;
-	for (auto &row : *result) {
-		DuckLakeMacroInfo macro_info;
-		macro_info.schema_id = SchemaIndex(row.GetValue<uint64_t>(0));
-		macro_info.macro_id = MacroIndex(row.GetValue<uint64_t>(1));
-		macro_info.macro_name = row.GetValue<Identifier>(2);
-		auto macro_implementations = row.GetValue<Value>(3);
-		macro_info.implementations = LoadMacroImplementations(macro_implementations);
-		macros.push_back(std::move(macro_info));
-	}
-
-	// load partition information
-	result = query_executor(snapshot, StringUtil::Format(R"(
-SELECT partition_id, part.table_id, partition_key_index, column_id, transform
-FROM {METADATA_CATALOG}.ducklake_partition_info part
-JOIN {METADATA_CATALOG}.ducklake_partition_column part_col USING (partition_id)
-WHERE %s
-ORDER BY part.table_id ASC, partition_id ASC, partition_key_index ASC
-)",
-	                                                     LiveRowFilter(row_visibility, "part", "partition",
-	                                                                   "{SNAPSHOT_ID} >= part.begin_snapshot AND "
-	                                                                   "({SNAPSHOT_ID} < part.end_snapshot OR "
-	                                                                   "part.end_snapshot IS NULL)")));
-	result->ThrowIfError("Failed to get partition information from DuckLake: ");
-	auto &partitions = catalog.partitions;
-	for (auto &row : *result) {
-		auto partition_id = row.GetValue<uint64_t>(0);
-		auto table_id = TableIndex(row.GetValue<uint64_t>(1));
-
-		if (partitions.empty() || partitions.back().table_id != table_id) {
-			DuckLakePartitionInfo partition_info;
-			partition_info.id = partition_id;
-			partition_info.table_id = table_id;
-			partitions.push_back(std::move(partition_info));
-		}
-		auto &partition_entry = partitions.back();
-
-		DuckLakePartitionFieldInfo partition_field;
-		partition_field.partition_key_index = row.GetValue<uint64_t>(2);
-		partition_field.field_id = FieldIndex(row.GetValue<uint64_t>(3));
-		partition_field.transform = row.GetValue<string>(4);
-		partition_entry.fields.push_back(std::move(partition_field));
-	}
-
-	// load sort information
-	result = query_executor(snapshot, StringUtil::Format(R"(
-SELECT sort.sort_id, sort.table_id, sort_expr.sort_key_index, sort_expr.expression, sort_expr.dialect, sort_expr.sort_direction, sort_expr.null_order
-FROM {METADATA_CATALOG}.ducklake_sort_info sort
-JOIN {METADATA_CATALOG}.ducklake_sort_expression sort_expr USING (sort_id)
-WHERE %s
-ORDER BY sort.table_id ASC, sort.sort_id ASC, sort_expr.sort_key_index ASC
-)",
-	                                                     LiveRowFilter(row_visibility, "sort", "sort",
-	                                                                   "{SNAPSHOT_ID} >= sort.begin_snapshot AND "
-	                                                                   "({SNAPSHOT_ID} < sort.end_snapshot OR "
-	                                                                   "sort.end_snapshot IS NULL)")));
-	result->ThrowIfError("Failed to get sort information from DuckLake: ");
-	auto &sorts = catalog.sorts;
-	for (auto &row : *result) {
-		auto sort_id = row.GetValue<uint64_t>(0);
-		auto table_id = TableIndex(row.GetValue<uint64_t>(1));
-
-		if (sorts.empty() || sorts.back().table_id != table_id) {
-			DuckLakeSortInfo sort_info;
-			sort_info.id = sort_id;
-			sort_info.table_id = table_id;
-			sorts.push_back(std::move(sort_info));
-		}
-		auto &sort_entry = sorts.back();
-
-		DuckLakeSortFieldInfo sort_field;
-		sort_field.sort_key_index = row.GetValue<uint64_t>(2);
-		sort_field.expression = row.GetValue<string>(3);
-		sort_field.dialect = row.GetValue<string>(4);
-
-		auto sort_direction_str = row.GetValue<string>(5);
-		sort_field.sort_direction =
-		    (StringUtil::CIEquals(sort_direction_str, "DESC") ? OrderType::DESCENDING : OrderType::ASCENDING);
-
-		auto null_order_str = row.GetValue<string>(6);
-		sort_field.null_order = (StringUtil::CIEquals(null_order_str, "NULLS_FIRST") ? OrderByNullType::NULLS_FIRST
-		                                                                             : OrderByNullType::NULLS_LAST);
-		sort_entry.fields.push_back(std::move(sort_field));
-	}
-
-	return catalog;
+	auto result = query_executor(snapshot, CatalogForSnapshotQuery(supports_v1_1_metadata, row_visibility));
+	return ParseCatalogForSnapshot(*result, base_data_path, separator);
 }
 
 static void TransformGlobalStatsRow(const QueryResultRow &row, vector<DuckLakeGlobalStatsInfo> &global_stats,

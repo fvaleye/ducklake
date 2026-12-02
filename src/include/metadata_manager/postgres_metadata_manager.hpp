@@ -42,6 +42,7 @@ public:
 
 	string GetColumnTypeInternal(const LogicalType &type) override;
 	string GetSnapshotAndStatsAndChangesQuery(DuckLakeSnapshot snapshot, bool include_exactness) const override;
+	string GetCatalogForSnapshotQuery(DuckLakeSnapshot snapshot) const override;
 	bool ListsInlinedDeletionTables() const override {
 		return true;
 	}
