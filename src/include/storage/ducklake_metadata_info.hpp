@@ -595,6 +595,7 @@ struct DuckLakeTableSizeInfo {
 	SchemaIndex schema_id;
 	TableIndex table_id;
 	string table_name;
+	string schema_name;
 	string table_uuid;
 	idx_t file_size_bytes = 0;
 	idx_t delete_file_size_bytes = 0;

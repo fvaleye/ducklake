@@ -8698,7 +8698,8 @@ SELECT
 	data_file_info.file_count AS data_file_count,
 	data_file_info.total_file_size AS data_total_size,
 	delete_file_info.file_count AS delete_file_count,
-	delete_file_info.total_file_size AS delete_total_size
+	delete_file_info.total_file_size AS delete_total_size,
+	(SELECT schema_name FROM {METADATA_CATALOG}.ducklake_schema WHERE schema_id = tbl.schema_id) AS schema_name
 FROM {METADATA_CATALOG}.ducklake_table tbl, LATERAL (
 	SELECT COUNT(*) file_count, SUM(file_size_bytes) total_file_size
 	FROM %s df
@@ -8724,6 +8725,7 @@ WHERE %s
 		TryReadValue(row, 5, table_size.file_size_bytes);
 		TryReadValue(row, 6, table_size.delete_file_count);
 		TryReadValue(row, 7, table_size.delete_file_size_bytes);
+		table_size.schema_name = row.GetValue<string>(8);
 		table_sizes.push_back(std::move(table_size));
 	}
 	return table_sizes;

@@ -26,3 +26,15 @@ query IIIIIII
 SELECT table_name, schema_id, table_id, file_count, file_size_bytes > 0, delete_file_count, delete_file_size_bytes > 0 FROM ducklake.table_info();
 ----
 test	0	1	1	true	1	true
+
+statement ok
+CREATE SCHEMA ducklake.s2
+
+statement ok
+CREATE TABLE ducklake.s2.test(i INTEGER)
+
+query II
+SELECT schema_name, table_name FROM ducklake.table_info() ORDER BY ALL
+----
+main	test
+s2	test

@@ -718,12 +718,17 @@ vector<DuckLakeTableSizeInfo> RESTMetadataManager::GetTableSizes(DuckLakeSnapsho
 	if (!data.catalog) {
 		return result; // LCOV_EXCL_LINE: the server returns the catalog that the request includes
 	}
+	unordered_map<idx_t, string> schema_names;
+	for (auto &schema : data.catalog->schemas) {
+		schema_names[schema.id.index] = schema.name.GetIdentifierName();
+	}
 	auto &client = GetClient();
 	for (auto &table : data.catalog->tables) {
 		DuckLakeTableSizeInfo size;
 		size.schema_id = table.schema_id;
 		size.table_id = table.id;
 		size.table_name = table.name.GetIdentifierName();
+		size.schema_name = schema_names[table.schema_id.index];
 		size.table_uuid = table.uuid;
 		auto add_files = [&](const vector<DuckLakeFileListExtendedEntry> &files) {
 			for (auto &file : files) {
