@@ -1234,6 +1234,8 @@ void DuckLakeTransaction::AddTableChanges(TableIndex table_id, const LocalTableD
 	bool inserted_data = false;
 	bool flushed_inline_data = false;
 	bool deleted_data = !table_changes.new_delete_files.empty();
+	bool deleted_inlined = !table_changes.new_inlined_data_deletes.empty() || table_changes.new_inlined_file_deletes;
+	bool deleted_rows = deleted_inlined;
 	for (auto &file : table_changes.new_data_files) {
 		if (!file.begin_snapshot.IsValid()) {
 			inserted_data = true;
@@ -1243,7 +1245,17 @@ void DuckLakeTransaction::AddTableChanges(TableIndex table_id, const LocalTableD
 		for (auto &delete_file : file.delete_files) {
 			// deleting flushed rows deletes committed rows
 			deleted_data |= delete_file.source == DeleteFileSource::REGULAR;
+			deleted_rows |= delete_file.source == DeleteFileSource::REGULAR;
 		}
+	}
+	// the delete files of a flush hold deletes that earlier snapshots committed
+	for (auto &entry : table_changes.new_delete_files) {
+		for (auto &delete_file : entry.second) {
+			deleted_rows |= delete_file.source == DeleteFileSource::REGULAR;
+		}
+	}
+	if (inserted_data || table_changes.new_inlined_data || deleted_rows) {
+		changes.tables_with_data_changes.insert(table_id);
 	}
 
 	if (inserted_data) {
@@ -1258,7 +1270,7 @@ void DuckLakeTransaction::AddTableChanges(TableIndex table_id, const LocalTableD
 	if (deleted_data) {
 		changes.tables_deleted_from.insert(table_id);
 	}
-	if (!table_changes.new_inlined_data_deletes.empty() || table_changes.new_inlined_file_deletes) {
+	if (deleted_inlined) {
 		changes.tables_deleted_inlined.insert(table_id);
 	}
 	for (auto &compaction : table_changes.compactions) {

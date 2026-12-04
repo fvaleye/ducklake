@@ -601,6 +601,7 @@ struct DuckLakeTableSizeInfo {
 	idx_t delete_file_size_bytes = 0;
 	idx_t file_count = 0;
 	idx_t delete_file_count = 0;
+	Value last_data_change = Value(LogicalType::TIMESTAMP_TZ);
 };
 
 struct DuckLakePath {

@@ -20,7 +20,7 @@ CREATE TABLE ducklake.t(i INTEGER)
 
 # Seed a ducklake_table_stats row (next_row_id=5) with NO matching ducklake_table_column_stats row.
 statement ok
-INSERT INTO dl.ducklake_table_stats VALUES (1, 5, 5, 100)
+INSERT INTO dl.ducklake_table_stats (table_id, record_count, next_row_id, file_size_bytes) VALUES (1, 5, 5, 100)
 
 # Data insert: existing stats are seeded before assigning row ids.
 statement ok

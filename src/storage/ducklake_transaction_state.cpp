@@ -458,6 +458,7 @@ string DuckLakeTransactionState::WriteSnapshotChanges(DuckLakeCommitState &commi
                                                       const DuckLakeCommitContext &context) const {
 	// re-add all inserted tables - transaction-local table identifiers should have been converted at this stage
 	changes.tables_deleted_from = tables_deleted_from;
+	changes.tables_with_data_changes = tables_deleted_from;
 	for (auto &entry : local_changes.Changes()) {
 		DuckLakeTransaction::AddTableChanges(commit_state.GetTableId(entry.first), entry.second, changes);
 	}
@@ -3177,6 +3178,10 @@ void DuckLakeTransactionState::Commit(DuckLakeSnapshot transaction_snapshot,
 				batch_queries +=
 				    CommitChanges(commit_state, attempt_changes, stats, context, attempt_dropped_file_stats);
 				batch_queries += WriteSnapshotChanges(commit_state, attempt_changes, context);
+				if (context.supports_v2_0_metadata) {
+					batch_queries += DuckLakeMetadataManager::UpdateLastDataChangeSql(
+					    attempt_changes.tables_with_data_changes, context.branch_keyed_lookups);
+				}
 			}
 			// on a catalog that commits each statement, running the batch already sends the commit
 			commit_sent = context.publishes_with_batch;

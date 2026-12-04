@@ -1,0 +1,173 @@
+# name: test/sql/functions/ducklake_table_info_last_data_change.test
+# description: inserts and deletes set the last data change of their table, flushes and expiry keep it
+# group: [functions]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', DATA_INLINING_ROW_LIMIT 10)
+
+statement ok
+CREATE TABLE dl.t(i INTEGER)
+
+statement ok
+CREATE SCHEMA dl.s2
+
+statement ok
+CREATE TABLE dl.s2.t(i INTEGER)
+
+query III
+SELECT schema_name, table_name, last_data_change FROM ducklake_table_info('dl') ORDER BY ALL
+----
+main	t	NULL
+s2	t	NULL
+
+statement ok
+CREATE VIEW last_change AS
+SELECT info.schema_name, info.table_name, snap.snapshot_id
+FROM ducklake_table_info('dl') info
+LEFT JOIN ducklake_snapshots('dl') snap ON snap.snapshot_time = info.last_data_change
+
+statement ok
+INSERT INTO dl.t SELECT range FROM range(100)
+
+query III
+SELECT * FROM last_change ORDER BY ALL
+----
+main	t	4
+s2	t	NULL
+
+statement ok
+INSERT INTO dl.t VALUES (1000), (1001)
+
+query III
+SELECT * FROM last_change ORDER BY ALL
+----
+main	t	5
+s2	t	NULL
+
+# delete of an inlined row
+statement ok
+DELETE FROM dl.t WHERE i = 1000
+
+query III
+SELECT * FROM last_change ORDER BY ALL
+----
+main	t	6
+s2	t	NULL
+
+# inlined delete of a row of a file
+statement ok
+DELETE FROM dl.t WHERE i = 1
+
+query III
+SELECT * FROM last_change ORDER BY ALL
+----
+main	t	7
+s2	t	NULL
+
+statement ok
+DELETE FROM dl.t WHERE i < 50
+
+query III
+SELECT * FROM last_change ORDER BY ALL
+----
+main	t	8
+s2	t	NULL
+
+statement ok
+CALL ducklake_flush_inlined_data('dl')
+
+query III
+SELECT * FROM last_change ORDER BY ALL
+----
+main	t	8
+s2	t	NULL
+
+statement ok
+DELETE FROM dl.t WHERE i = 60
+
+# a flush of inlined deletes alone is recorded like a delete, the insert of the same commit dates its own table only
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO dl.s2.t SELECT range FROM range(100)
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', schema_name => 'main', table_name => 't')
+
+statement ok
+COMMIT
+
+query III
+SELECT * FROM last_change ORDER BY ALL
+----
+main	t	10
+s2	t	11
+
+# a delete of every row of a file drops the file
+statement ok
+DELETE FROM dl.s2.t
+
+query III
+SELECT * FROM last_change ORDER BY ALL
+----
+main	t	10
+s2	t	12
+
+# the commit that creates a table dates it
+statement ok
+CREATE TABLE dl.c AS SELECT range AS i FROM range(3)
+
+query III
+SELECT * FROM last_change WHERE table_name = 'c'
+----
+main	c	13
+
+# a delete of rows that the same commit flushes to a file
+statement ok
+BEGIN
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', table_name => 'c')
+
+statement ok
+DELETE FROM dl.c WHERE i = 1
+
+statement ok
+COMMIT
+
+query III
+SELECT * FROM last_change WHERE table_name = 'c'
+----
+main	c	14
+
+# the flushes above did run
+query II
+SELECT snapshot_id, changes FROM ducklake_snapshots('dl') WHERE snapshot_id IN (9, 11, 14) ORDER BY ALL
+----
+9	{tables_deleted_from=[1], flushed_inlined=[1]}
+11	{tables_inserted_into=[3], tables_deleted_from=[1]}
+14	{tables_deleted_from=[4], flushed_inlined=[4]}
+
+statement ok
+SET VARIABLE changed_at = (
+	SELECT last_data_change FROM ducklake_table_info('dl') WHERE schema_name = 'main' AND table_name = 't'
+)
+
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => now())
+
+query II
+SELECT (SELECT count(*) FROM ducklake_snapshots('dl') WHERE snapshot_id = 10), last_data_change = getvariable('changed_at')
+FROM ducklake_table_info('dl')
+WHERE schema_name = 'main' AND table_name = 't'
+----
+0	true

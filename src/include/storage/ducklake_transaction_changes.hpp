@@ -45,6 +45,8 @@ struct TransactionChangeInformation {
 	set<TableIndex> tables_compacted;
 	set<TableIndex> tables_merge_adjacent;
 	set<TableIndex> tables_rewrite_delete;
+	//! Tables whose rows the transaction inserts or deletes, which flushes and compactions do not
+	set<TableIndex> tables_with_data_changes;
 	//! The snapshot tags created and dropped, by name
 	case_insensitive_set_t created_snapshot_tags;
 	case_insensitive_set_t dropped_snapshot_tags;

@@ -376,6 +376,7 @@ public:
 	virtual string GetTagTableStatement();
 	virtual string GetColumnTagTableStatement();
 	virtual string GetViewColumnTagTableStatement();
+	virtual string GetTableStatsTableStatement();
 	//! A catalog table whose version rows end in a companion table, with the key columns naming an entity
 	struct RowVisibilityKind {
 		string kind;
@@ -740,6 +741,8 @@ public:
 	                                   bool file_events);
 	//! Add the rows stored in the inlined data tables to a known record count
 	static string AddInlinedRowCountsSql(TableIndex table_id, const vector<Identifier> &inlined_table_names);
+	//! Set the last data change of the given tables to the time of the snapshot the batch inserts
+	static string UpdateLastDataChangeSql(const set<TableIndex> &table_ids, bool keyed_lookups);
 	static SnapshotChangeInfo
 	GetSnapshotAndStatsAndChanges(SnapshotAndStats &current_snapshot,
 	                              const std::function<unique_ptr<QueryResult>(string)> &executor, const string &query,
@@ -884,6 +887,7 @@ public:
 		bool changes_has_branch_column = false;
 		bool has_changes_rebuild = false;
 		bool has_changes_old = false;
+		bool last_data_change_column = true;
 	};
 	V2_0SnapshotAdditions ProbeV2_0SnapshotAdditions();
 	//! The first batch of a rebuild, which takes the snapshot tables away by name and commits

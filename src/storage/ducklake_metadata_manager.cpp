@@ -413,6 +413,11 @@ string DuckLakeMetadataManager::GetViewColumnTagTableStatement() {
 	       "begin_snapshot BIGINT, end_snapshot BIGINT, key VARCHAR, value VARCHAR);";
 }
 
+string DuckLakeMetadataManager::GetTableStatsTableStatement() {
+	return "CREATE TABLE {METADATA_CATALOG}.ducklake_table_stats(table_id BIGINT, record_count BIGINT, next_row_id "
+	       "BIGINT, file_size_bytes BIGINT);";
+}
+
 const vector<DuckLakeMetadataManager::RowVisibilityKind> &DuckLakeMetadataManager::RowVisibilityKinds() {
 	static const vector<RowVisibilityKind> KINDS = {{"schema", {"schema_id"}},
 	                                                {"table", {"table_id"}},
@@ -743,8 +748,7 @@ string DuckLakeMetadataManager::GetCreateTableStatements() {
 	    "BIGINT, min_value VARCHAR, max_value VARCHAR, contains_nan BOOLEAN, extra_stats VARCHAR);");
 	statements.push_back(GetDeleteFileTableStatement());
 	statements.push_back(GetColumnTableStatement());
-	statements.push_back("CREATE TABLE {METADATA_CATALOG}.ducklake_table_stats(table_id BIGINT, record_count BIGINT, "
-	                     "next_row_id BIGINT, file_size_bytes BIGINT);");
+	statements.push_back(GetTableStatsTableStatement());
 	statements.push_back(GetTableColumnStatsTableStatement());
 	statements.push_back(GetPartitionInfoTableStatement());
 	statements.push_back("CREATE TABLE {METADATA_CATALOG}.ducklake_partition_column(partition_id BIGINT, table_id "
@@ -1115,6 +1119,13 @@ void DuckLakeMetadataManager::MigrateV11(bool from_dev1) {
 	}
 	auto migrate_query = V2_0SnapshotAdditionsSql(layout.additions) + V2_0FileEventsSql(layout.ranges) +
 	                     V2_0RowCompanionsSql(layout.rows) + V2_0InlinedCompanionSql(layout.inlined);
+	if (layout.additions.last_data_change_column) {
+		// a backend without TIMESTAMPTZ keeps it as text with its offset, like the tables it creates
+		auto &unsupported_types = GetMetadataProfile().natively_unsupported_types;
+		auto type = unsupported_types.count(LogicalTypeId::TIMESTAMP_TZ) ? "VARCHAR" : "TIMESTAMPTZ";
+		migrate_query += StringUtil::Format(
+		    "ALTER TABLE {METADATA_CATALOG}.ducklake_table_stats ADD COLUMN last_data_change %s;\n", type);
+	}
 	migrate_query += "UPDATE {METADATA_CATALOG}.ducklake_metadata SET value = '2.0-dev1' WHERE key = 'version';\n";
 	ExecuteMigration(migrate_query, false, from_version, "2.0-dev1");
 }
@@ -1715,6 +1726,7 @@ DuckLakeMetadataManager::V2_0SnapshotAdditions DuckLakeMetadataManager::ProbeV2_
 	missing.changes_has_branch_column = HasMetadataColumn("ducklake_snapshot_changes", "branch_id");
 	missing.has_changes_rebuild = HasMetadataColumn("ducklake_snapshot_changes_rebuild", "branch_id");
 	missing.has_changes_old = HasMetadataColumn("ducklake_snapshot_changes_old", "snapshot_id");
+	missing.last_data_change_column = !HasMetadataColumn("ducklake_table_stats", "last_data_change");
 	// each table rebuilds on its own probes, a missing table reads as a missing branch column
 	missing.rebuild_snapshots =
 	    !missing.snapshot_has_branch_column || missing.has_snapshot_rebuild || missing.has_snapshot_old;
@@ -1740,6 +1752,7 @@ string DuckLakeMetadataManager::MissingV2_0Step() {
 	    {"ducklake_branch", "branch_id"},          {"ducklake_snapshot_tag", "tag_name"},
 	    {"ducklake_file_visibility", "branch_id"}, {"ducklake_delete_file_visibility", "branch_id"},
 	    {"ducklake_data_file", "data_file_id"},    {"ducklake_delete_file", "delete_file_id"}};
+	complete_layout.emplace_back("ducklake_table_stats", "last_data_change");
 	for (auto &kind : RowVisibilityKinds()) {
 		// a companion binds under its final name only once the step renamed it into place
 		complete_layout.emplace_back(RowTableName(kind.kind), "branch_id");
@@ -1766,6 +1779,9 @@ string DuckLakeMetadataManager::MissingV2_0Step() {
 	}
 	if (layout.inlined.Incomplete()) {
 		return "the inlined data visibility";
+	}
+	if (layout.additions.last_data_change_column) {
+		return "the last data change of the table stats";
 	}
 	return string();
 }
@@ -7590,7 +7606,8 @@ string DuckLakeMetadataManager::UpdateGlobalTableStatsSql(const DuckLakeGlobalSt
 
 	if (!stats.initialized) {
 		batch_query +=
-		    StringUtil::Format("INSERT INTO {METADATA_CATALOG}.ducklake_table_stats VALUES (%d, %s, %d, %d);",
+		    StringUtil::Format("INSERT INTO {METADATA_CATALOG}.ducklake_table_stats (table_id, record_count, "
+		                       "next_row_id, file_size_bytes) VALUES (%d, %s, %d, %d);",
 		                       stats.table_id.index, record_count, stats.next_row_id, stats.table_size_bytes);
 		batch_query += InsertTableColumnStatsSql(stats, write_stats_exactness);
 	} else {
@@ -7645,6 +7662,18 @@ WHERE table_id = %d AND record_count IS NOT NULL;)",
 		                                  inlined_table_name, table_id.index);
 	}
 	return batch_query;
+}
+
+string DuckLakeMetadataManager::UpdateLastDataChangeSql(const set<TableIndex> &table_ids, bool keyed_lookups) {
+	if (table_ids.empty()) {
+		return string();
+	}
+	// the time of the inserted snapshot row, as Postgres reads its clock again for each statement
+	return StringUtil::Format(R"(
+UPDATE {METADATA_CATALOG}.ducklake_table_stats SET last_data_change = (
+	SELECT snapshot_time FROM {METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_id = {SNAPSHOT_ID}%s
+) WHERE table_id IN (%s);)",
+	                          keyed_lookups ? " AND branch_id = 0" : "", GenerateIDList(table_ids));
 }
 
 string DuckLakeMetadataManager::RefreshTableSizesSql(const set<TableIndex> &table_ids,
@@ -8691,6 +8720,12 @@ unordered_set<idx_t> DuckLakeMetadataManager::GetTablesWithRewriteCandidates(con
 vector<DuckLakeTableSizeInfo> DuckLakeMetadataManager::GetTableSizes(DuckLakeSnapshot snapshot) {
 	vector<DuckLakeTableSizeInfo> table_sizes;
 	auto row_visibility = transaction.GetCatalog().SupportsRowVisibility();
+	string last_data_change = "NULL";
+	if (row_visibility) {
+		// the table stats keep the last data change from the 2.0 layout on
+		last_data_change =
+		    "(SELECT last_data_change FROM {METADATA_CATALOG}.ducklake_table_stats WHERE table_id = tbl.table_id)";
+	}
 	auto result =
 	    Query(snapshot, StringUtil::Format(R"(
 SELECT
@@ -8699,7 +8734,8 @@ SELECT
 	data_file_info.total_file_size AS data_total_size,
 	delete_file_info.file_count AS delete_file_count,
 	delete_file_info.total_file_size AS delete_total_size,
-	(SELECT schema_name FROM {METADATA_CATALOG}.ducklake_schema WHERE schema_id = tbl.schema_id) AS schema_name
+	(SELECT schema_name FROM {METADATA_CATALOG}.ducklake_schema WHERE schema_id = tbl.schema_id) AS schema_name,
+	%s AS last_data_change
 FROM {METADATA_CATALOG}.ducklake_table tbl, LATERAL (
 	SELECT COUNT(*) file_count, SUM(file_size_bytes) total_file_size
 	FROM %s df
@@ -8711,10 +8747,11 @@ FROM {METADATA_CATALOG}.ducklake_table tbl, LATERAL (
 ) delete_file_info
 WHERE %s
 )",
-	                                       DataFiles(), DeleteFiles(),
+	                                       last_data_change, DataFiles(), DeleteFiles(),
 	                                       LiveRowFilter(row_visibility, "tbl", "table",
 	                                                     "{SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < "
 	                                                     "end_snapshot OR end_snapshot IS NULL)")));
+	auto context = transaction.context.lock();
 	for (auto &row : *result) {
 		DuckLakeTableSizeInfo table_size;
 		table_size.schema_id = SchemaIndex(row.GetValue<idx_t>(0));
@@ -8726,6 +8763,9 @@ WHERE %s
 		TryReadValue(row, 6, table_size.delete_file_count);
 		TryReadValue(row, 7, table_size.delete_file_size_bytes);
 		table_size.schema_name = row.GetValue<string>(8);
+		if (!row.IsNull(9)) {
+			table_size.last_data_change = row.GetBaseValue(9).CastAs(*context, LogicalType::TIMESTAMP_TZ);
+		}
 		table_sizes.push_back(std::move(table_size));
 	}
 	return table_sizes;

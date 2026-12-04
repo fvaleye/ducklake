@@ -607,7 +607,8 @@
         "test/sql/migration/v20_inlined_dropped_table_rows.test",
         "test/sql/migration/v20_inlined_orphan_deletions.test",
         "test/sql/migration/v20_inlined_rows_after_first_batch.test",
-        "test/sql/migration/v20_inlined_interrupted_step.test"
+        "test/sql/migration/v20_inlined_interrupted_step.test",
+        "test/sql/migration/v20_dev1_last_data_change.test"
       ]
     },
     {
@@ -645,6 +646,12 @@
         "test/sql/tags/tags_transaction.test",
         "test/sql/tags/tags_version_gate.test",
         "test/sql/tags/tags_row_collation.test"
+      ]
+    },
+    {
+      "reason": "Reads the last data change of a table, which the REST API does not carry: the server records it when it commits",
+      "paths": [
+        "test/sql/functions/ducklake_table_info_last_data_change.test"
       ]
     },
     {

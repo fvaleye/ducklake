@@ -15,6 +15,12 @@
       ]
     },
     {
+      "reason": "The last data change of the table stats does not exist in a DuckLake 1.0 catalog",
+      "paths": [
+        "test/sql/functions/ducklake_table_info_last_data_change.test"
+      ]
+    },
+    {
       "reason": "Parquet is statically loaded in this config, test requires missing parquet",
       "paths": [
         "test/sql/general/missing_parquet.test"
@@ -36,7 +42,8 @@
         "test/sql/partitioning/epoch_version_gate.test",
         "test/sql/stats/stats_exactness_inlined.test",
         "test/sql/types/null_type_version_gate.test",
-        "test/sql/macros/null_default_version_gate.test"
+        "test/sql/macros/null_default_version_gate.test",
+        "test/sql/migration/v20_dev1_last_data_change.test"
       ]
     },
     {

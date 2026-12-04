@@ -25,6 +25,7 @@ static unique_ptr<FunctionData> DuckLakeTableInfoBind(ClientContext &context, Ta
 		row_values.push_back(Value::BIGINT(NumericCast<int64_t>(table_info.delete_file_count)));
 		row_values.push_back(Value::BIGINT(NumericCast<int64_t>(table_info.delete_file_size_bytes)));
 		row_values.push_back(Value(table_info.schema_name));
+		row_values.push_back(table_info.last_data_change);
 		result->rows.push_back(std::move(row_values));
 	}
 
@@ -54,6 +55,9 @@ static unique_ptr<FunctionData> DuckLakeTableInfoBind(ClientContext &context, Ta
 
 	names.emplace_back("schema_name");
 	return_types.emplace_back(LogicalType::VARCHAR);
+
+	names.emplace_back("last_data_change");
+	return_types.emplace_back(LogicalType::TIMESTAMP_TZ);
 	return std::move(result);
 }
 

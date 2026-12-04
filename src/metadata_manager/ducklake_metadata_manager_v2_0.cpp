@@ -112,6 +112,12 @@ string DuckLakeMetadataManagerV2_0<Base>::GetSnapshotChangesTableStatement() {
 }
 
 template <typename Base>
+string DuckLakeMetadataManagerV2_0<Base>::GetTableStatsTableStatement() {
+	return "CREATE TABLE {METADATA_CATALOG}.ducklake_table_stats(table_id BIGINT, record_count BIGINT, next_row_id "
+	       "BIGINT, file_size_bytes BIGINT, last_data_change TIMESTAMPTZ);";
+}
+
+template <typename Base>
 string DuckLakeMetadataManagerV2_0<Base>::GetVersionString() {
 	constexpr auto VERSION = DuckLakeVersion::V2_0_DEV1;
 	return DuckLakeVersionToString(VERSION);
