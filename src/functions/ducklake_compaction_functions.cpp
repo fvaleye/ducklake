@@ -958,7 +958,8 @@ static unique_ptr<LogicalOperator> BindCompaction(ClientContext &context, TableF
 		tables = DuckLakeBaseMetadataFunction::GetTablesInScope(context, ducklake_catalog, schema, string());
 	}
 	// the candidate tables, found before any table lists its files
-	bool skip_tables_without_files = tables.size() > 1;
+	bool size_bounded = min_file_size.IsValid() || max_file_size.IsValid();
+	bool skip_tables_without_files = tables.size() > 1 || size_bounded;
 	unordered_set<idx_t> tables_with_files;
 	if (skip_tables_without_files && type == CompactionType::REWRITE_DELETES) {
 		vector<TableIndex> table_ids;
@@ -967,7 +968,8 @@ static unique_ptr<LogicalOperator> BindCompaction(ClientContext &context, TableF
 		}
 		tables_with_files = transaction.GetMetadataManager().GetTablesWithRewriteCandidates(table_ids);
 	} else if (skip_tables_without_files) {
-		tables_with_files = transaction.GetMetadataManager().GetTablesWithMergeCandidates(merge_options);
+		auto table_id = tables.size() == 1 ? tables.front().get().GetTableId() : TableIndex();
+		tables_with_files = transaction.GetMetadataManager().GetTablesWithMergeCandidates(merge_options, table_id);
 	}
 	vector<unique_ptr<LogicalOperator>> compactions;
 	for (auto &table_ref : tables) {

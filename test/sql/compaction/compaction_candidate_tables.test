@@ -125,6 +125,30 @@ FROM (SELECT (SELECT catalog_type FROM ducklake_settings('dl')) IN ('duckdb', 's
 ----
 1	0
 
+# the rewrite ended a file of deleted, one read finds its live file alone in range, so deleted lists no files
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL enable_logging('DuckLakeMetadata')
+
+query I
+SELECT count(*) FROM ducklake_merge_adjacent_files('dl', 'deleted', min_file_size => 1)
+----
+0
+
+statement ok
+CALL disable_logging()
+
+query II
+SELECT CASE WHEN counted THEN reads ELSE 1 END, CASE WHEN counted THEN lists ELSE 0 END
+FROM (SELECT (SELECT catalog_type FROM ducklake_settings('dl')) IN ('duckdb', 'sqlite', 'postgres') AS counted,
+             count(*) FILTER (WHERE query LIKE '%two_files GROUP BY table_id HAVING%') AS reads,
+             count(*) FILTER (WHERE query LIKE '%snapshot_ranges AS%') AS lists
+      FROM duckdb_logs_parsed('DuckLakeMetadata'))
+----
+1	0
+
 query IIII
 SELECT (SELECT count(*) FROM dl.single), (SELECT list(i ORDER BY i) FROM dl.pair),
        (SELECT list(i ORDER BY i) FROM dl.deleted), (SELECT list(i ORDER BY i) FROM dl.inlined_deletes)

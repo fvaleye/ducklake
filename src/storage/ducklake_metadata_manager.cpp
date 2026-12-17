@@ -10979,14 +10979,22 @@ static string TablesWithLiveFilesQuery(bool main_events, const string &file_sour
 	    file_filter, more_than);
 }
 
-unordered_set<idx_t>
-DuckLakeMetadataManager::GetTablesWithMergeCandidates(const DuckLakeMergeAdjacentOptions &options) {
+unordered_set<idx_t> DuckLakeMetadataManager::GetTablesWithMergeCandidates(const DuckLakeMergeAdjacentOptions &options,
+                                                                           TableIndex table_id) {
 	// a merge needs two live files of a table within the size bounds of the call
-	auto file_filter = FileSizeFilter("file_size_bytes", options.min_file_size, options.max_file_size);
-	auto on_branch = transaction.GetCatalog().OnBranch();
-	auto result =
-	    Query(TablesWithLiveFilesQuery(WritesFileVisibilityEvents() && !on_branch, DataFiles(),
-	                                   "ducklake_file_visibility", 1, file_filter + OwnSegmentFilter("begin_segment")));
+	auto file_filter = FileSizeFilter("file_size_bytes", options.min_file_size, options.max_file_size) +
+	                   OwnSegmentFilter("begin_segment");
+	string query;
+	if (table_id.IsValid()) {
+		// one table needs no full count, two of its files in range are enough
+		query = StringUtil::Format("SELECT table_id FROM (SELECT table_id FROM %s WHERE table_id = %d AND "
+		                           "end_snapshot IS NULL%s LIMIT 2) two_files GROUP BY table_id HAVING COUNT(*) > 1",
+		                           DataFiles(table_id), table_id.index, file_filter);
+	} else {
+		auto main_events = WritesFileVisibilityEvents() && !transaction.GetCatalog().OnBranch();
+		query = TablesWithLiveFilesQuery(main_events, DataFiles(), "ducklake_file_visibility", 1, file_filter);
+	}
+	auto result = Query(query);
 	result->ThrowIfError("Failed to get the tables with merge candidates from DuckLake: ");
 	unordered_set<idx_t> table_ids;
 	for (auto &row : *result) {

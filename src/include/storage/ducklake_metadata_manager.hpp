@@ -949,8 +949,8 @@ public:
 	void DeleteOrphanInlinedRowEnds(const set<idx_t> &table_ids, const map<idx_t, vector<Identifier>> &payloads,
 	                                idx_t listed_snapshot, idx_t branch_id);
 	virtual vector<DuckLakeTableSizeInfo> GetTableSizes(DuckLakeSnapshot snapshot);
-	//! The tables with more than one live data file within the size bounds of the merge
-	unordered_set<idx_t> GetTablesWithMergeCandidates(const DuckLakeMergeAdjacentOptions &options);
+	//! The tables with more than one live data file within the size bounds of the merge, only table_id when given
+	unordered_set<idx_t> GetTablesWithMergeCandidates(const DuckLakeMergeAdjacentOptions &options, TableIndex table_id);
 	//! The tables in scope with live delete files or inlined deletions
 	unordered_set<idx_t> GetTablesWithRewriteCandidates(const vector<TableIndex> &table_ids);
 	//! Returns the rows the option is expected to have after it is written

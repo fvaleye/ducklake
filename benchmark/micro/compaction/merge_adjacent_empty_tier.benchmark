@@ -1,0 +1,28 @@
+# name: benchmark/micro/compaction/merge_adjacent_empty_tier.benchmark
+# description: Sixty merge calls whose size bounds rule out all 10000 files of one partitioned table
+# group: [compaction]
+
+name Merge Adjacent Empty Tier
+group micro
+subgroup compaction
+
+require ducklake
+
+require parquet
+
+argument work empty_tier_files_work
+
+include benchmark/micro/fixtures/inlined_deletion_files.benchmark.in
+
+include benchmark/micro/fixtures/restore_cleanup.benchmark.in
+
+# Every file is smaller than min_file_size, so no call lists the files of the table
+run
+@for k in range(60)
+SELECT count(*) AS merges FROM ducklake_merge_adjacent_files('lake', 't', min_file_size => 1000000);
+@end
+
+result_query III
+SELECT merges, (SELECT count(*) FROM ducklake_list_files('lake', 't')), (SELECT count(*) FROM lake.t) FROM __answer;
+----
+0	10000	190000
