@@ -5190,6 +5190,7 @@ DuckLakeMetadataManager::GetFilesForTable(DuckLakeTableEntry &table, DuckLakeSna
 	}
 
 	vector<DuckLakeFileListEntry> files;
+	files.reserve(result->RowCount());
 	for (auto &row : *result) {
 		DuckLakeFileListEntry file_entry;
 		idx_t col_idx = 0;
