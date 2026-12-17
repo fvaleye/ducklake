@@ -570,6 +570,13 @@ string PostgresMetadataManager::GetLatestSnapshotQuery() const {
 	return PostgresQuery(remote_query);
 }
 
+string PostgresMetadataManager::GetTableSizesQuery(DuckLakeSnapshot snapshot) {
+	auto query = DuckLakeMetadataManager::GetTableSizesQuery(snapshot);
+	SubstituteCatalogPlaceholders(query, SQLQuotedIdentifier::ToString(transaction.GetCatalog().MetadataSchemaName()));
+	SubstituteSnapshotPlaceholders(snapshot, query);
+	return PostgresQuery(query);
+}
+
 string PostgresMetadataManager::GetSnapshotAndStatsAndChangesQuery(DuckLakeSnapshot snapshot,
                                                                    bool include_exactness) const {
 	// one statement reads the latest snapshot and the table stats from the same state at any isolation level

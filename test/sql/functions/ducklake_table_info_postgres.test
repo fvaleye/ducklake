@@ -1,0 +1,45 @@
+# name: test/sql/functions/ducklake_table_info_postgres.test
+# description: PostgreSQL returns exact data and delete file totals in one read
+# group: [functions]
+
+require ducklake
+
+require parquet
+
+require postgres_scanner
+
+require-env DUCKLAKE_CONNECTION postgres:dbname=ducklakedb
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE dl.t AS SELECT i FROM range(10) t(i)
+
+statement ok
+DELETE FROM dl.t WHERE i = 0
+
+statement ok
+CREATE TABLE dl.empty_table (i INTEGER)
+
+# The byte total must remain exact above the range of consecutive integers in a double
+statement ok
+UPDATE meta.ducklake_data_file SET file_size_bytes = 9007199254740993
+
+statement ok
+CALL enable_logging('PostgresQueryLog', storage = 'memory')
+
+query IIIII
+SELECT table_name, file_count, file_size_bytes, delete_file_count, delete_file_size_bytes > 0
+FROM dl.table_info() ORDER BY table_name
+----
+empty_table	0	0	0	false
+t	1	9007199254740993	1	true
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%SUM(file_size_bytes)%ducklake_data_file%SUM(file_size_bytes)%ducklake_delete_file%'
+----
+1

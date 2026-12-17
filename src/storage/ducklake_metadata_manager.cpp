@@ -10970,8 +10970,7 @@ unordered_set<idx_t> DuckLakeMetadataManager::GetTablesWithRewriteCandidates(con
 	return candidates;
 }
 
-vector<DuckLakeTableSizeInfo> DuckLakeMetadataManager::GetTableSizes(DuckLakeSnapshot snapshot) {
-	vector<DuckLakeTableSizeInfo> table_sizes;
+string DuckLakeMetadataManager::GetTableSizesQuery(DuckLakeSnapshot) {
 	auto row_visibility = transaction.GetCatalog().SupportsRowVisibility();
 	auto &chain = transaction.GetCatalog().AttachedChain();
 	// a branch counts the delete file its scan reads per data file, the chosen one of a data file of its view
@@ -10988,26 +10987,35 @@ vector<DuckLakeTableSizeInfo> DuckLakeMetadataManager::GetTableSizes(DuckLakeSna
 		                                     live_data_file) +
 		               ")";
 	}
-	auto result = Query(snapshot, StringUtil::Format(R"(
+	// Read SUM(bigint) as text to keep the full unsigned range without a conversion through double.
+	auto file_sizes = [](const string &files) {
+		return StringUtil::Format(R"(
+	SELECT table_id, COUNT(*) file_count, CAST(SUM(file_size_bytes) AS VARCHAR) total_file_size
+	FROM %s df
+	WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_snapshot IS NULL)
+	GROUP BY table_id
+)",
+		                          files);
+	};
+	return StringUtil::Format(R"(
 SELECT
-	schema_id, table_id, table_name, table_uuid,
+	tbl.schema_id, tbl.table_id, tbl.table_name, tbl.table_uuid,
 	data_file_info.file_count AS data_file_count,
 	data_file_info.total_file_size AS data_total_size,
 	delete_file_info.file_count AS delete_file_count,
 	delete_file_info.total_file_size AS delete_total_size
-FROM {METADATA_CATALOG}.ducklake_table tbl, LATERAL (
-	SELECT COUNT(*) file_count, SUM(file_size_bytes) total_file_size
-	FROM %s df
-	WHERE df.table_id = tbl.table_id AND {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_snapshot IS NULL)
-) data_file_info, LATERAL (
-	SELECT COUNT(*) file_count, SUM(file_size_bytes) total_file_size
-	FROM %s df
-	WHERE df.table_id = tbl.table_id AND {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_snapshot IS NULL)
-) delete_file_info
+FROM {METADATA_CATALOG}.ducklake_table tbl
+LEFT JOIN (%s) data_file_info ON data_file_info.table_id = tbl.table_id
+LEFT JOIN (%s) delete_file_info ON delete_file_info.table_id = tbl.table_id
 WHERE %s
 )",
-	                                                 DataFiles(), delete_files,
-	                                                 LiveRowFilter(row_visibility, chain, "tbl", "table")));
+	                          file_sizes(DataFiles()), file_sizes(delete_files),
+	                          LiveRowFilter(row_visibility, chain, "tbl", "table"));
+}
+
+vector<DuckLakeTableSizeInfo> DuckLakeMetadataManager::GetTableSizes(DuckLakeSnapshot snapshot) {
+	vector<DuckLakeTableSizeInfo> table_sizes;
+	auto result = Query(snapshot, GetTableSizesQuery(snapshot));
 	for (auto &row : *result) {
 		DuckLakeTableSizeInfo table_size;
 		table_size.schema_id = SchemaIndex(row.GetValue<idx_t>(0));
