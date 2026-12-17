@@ -318,7 +318,7 @@ unique_ptr<QueryResult> DuckLakeMetadataManager::AttachMetadata(const string &at
 }
 
 string DuckLakeMetadataManager::MetadataExistsQuery() const {
-	return "SELECT NULL FROM {METADATA_CATALOG}.ducklake_metadata LIMIT 1";
+	return "SELECT NULL FROM {METADATA_CATALOG}.ducklake_metadata LIMIT 0";
 }
 
 bool DuckLakeMetadataManager::MetadataExists() {
