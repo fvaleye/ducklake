@@ -868,9 +868,11 @@ public:
 	                              bool file_events, const DuckLakeBranchChain &chain);
 	//! The head predicate selects the snapshots of the commit lineage, the commit branch the changes that conflict
 	static string SnapshotAndStatsAndChangesQuery(bool include_exactness, bool branch_aware,
-	                                              const string &head_predicate, idx_t commit_branch_id);
-	//! The query of the conflict check, which must read the latest snapshot and the table stats consistently
-	virtual string GetSnapshotAndStatsAndChangesQuery(DuckLakeSnapshot snapshot, bool include_exactness) const;
+	                                              const string &head_predicate, idx_t commit_branch_id,
+	                                              optional_ptr<const vector<TableIndex>> stats_tables);
+	//! The conflict check reads the latest snapshot and the stats of stats_tables, or of all tables, consistently
+	virtual string GetSnapshotAndStatsAndChangesQuery(DuckLakeSnapshot snapshot, bool include_exactness,
+	                                                  optional_ptr<const vector<TableIndex>> stats_tables) const;
 	//! The head stays unset when the lineage of a branch holds no snapshot
 	static SnapshotChangeInfo ParseSnapshotAndStatsAndChanges(QueryResult &result, SnapshotAndStats &current_snapshot,
 	                                                          const DuckLakeBranchChain &chain);

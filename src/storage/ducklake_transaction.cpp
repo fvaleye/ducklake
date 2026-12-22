@@ -1980,9 +1980,6 @@ void DuckLakeTransaction::RunCommitLoop(ClientContext &client_context, DuckLakeS
 	};
 	// a commit reads the stats of the tables it changes in one query, not of the whole lake
 	auto commit_tables = transaction_changes.GetChangedTables();
-	for (auto &entry : state->local_changes.Changes()) {
-		commit_tables.push_back(entry.first);
-	}
 	context.get_table_stats = [&](TableIndex table_id) {
 		return ducklake_catalog.GetTableStats(*this, GetSnapshot(), table_id, &commit_tables);
 	};
@@ -2104,8 +2101,10 @@ void DuckLakeTransaction::RunCommitLoop(ClientContext &client_context, DuckLakeS
 			VerifyAttachedChain(branch_check_failed);
 		};
 	}
-	context.snapshot_and_stats_query =
-	    metadata_manager->GetSnapshotAndStatsAndChangesQuery(transaction_snapshot, context.SupportsV1_1Metadata());
+	// the tables of a merged branch are only known in the attempt, so a merge reads the stats of every table
+	bool merges_branch = !transaction_changes.merged_branches.empty();
+	context.snapshot_and_stats_query = metadata_manager->GetSnapshotAndStatsAndChangesQuery(
+	    transaction_snapshot, context.SupportsV1_1Metadata(), merges_branch ? nullptr : &commit_tables);
 	state->Commit(transaction_changes, retry_config, context);
 	if (!committed_expiry.empty()) {
 		try {

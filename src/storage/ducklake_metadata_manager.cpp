@@ -4262,6 +4262,16 @@ bool DuckLakeMetadataManager::ResultHasColumn(QueryResult &result, const string 
 	return false;
 }
 
+//! Joins the table stats with the column stats of the tables that pass the filter
+static string ColumnStatsJoin(const string &table_filter) {
+	if (table_filter.empty()) {
+		return "LEFT JOIN {METADATA_CATALOG}.ducklake_table_column_stats USING (table_id)\n";
+	}
+	// the join does not pass the filter on to the column stats, so a scan of them filters on its own
+	return "LEFT JOIN (SELECT * FROM {METADATA_CATALOG}.ducklake_table_column_stats " + table_filter +
+	       ") ducklake_table_column_stats USING (table_id)\n";
+}
+
 static string TableStatsQuery(const string &select_list, bool include_column_stats,
                               const vector<TableIndex> &table_ids = {}) {
 	string table_filter;
@@ -4269,12 +4279,8 @@ static string TableStatsQuery(const string &select_list, bool include_column_sta
 		table_filter = "WHERE table_id IN (" + GenerateIDList(table_ids) + ")\n";
 	}
 	auto query = "\nSELECT " + select_list + "\nFROM {METADATA_CATALOG}.ducklake_table_stats\n";
-	if (include_column_stats && table_filter.empty()) {
-		query += "LEFT JOIN {METADATA_CATALOG}.ducklake_table_column_stats USING (table_id)\n";
-	} else if (include_column_stats) {
-		// the join does not pass the filter on to the column stats, so a scan of them filters on its own
-		query += "LEFT JOIN (SELECT * FROM {METADATA_CATALOG}.ducklake_table_column_stats " + table_filter +
-		         ") ducklake_table_column_stats USING (table_id)\n";
+	if (include_column_stats) {
+		query += ColumnStatsJoin(table_filter);
 	}
 	query += table_filter;
 	if (include_column_stats) {
@@ -9198,7 +9204,8 @@ string DuckLakeMetadataManager::WriteSnapshotChangesSql(const SnapshotChangeInfo
 }
 
 string DuckLakeMetadataManager::SnapshotAndStatsAndChangesQuery(bool include_exactness, bool branch_aware,
-                                                                const string &head_predicate, idx_t commit_branch_id) {
+                                                                const string &head_predicate, idx_t commit_branch_id,
+                                                                optional_ptr<const vector<TableIndex>> stats_tables) {
 	// both UNION arms must stay column-aligned - extend them together
 	string snapshot_arm_padding;
 	string stats_arm_columns;
@@ -9219,6 +9226,11 @@ string DuckLakeMetadataManager::SnapshotAndStatsAndChangesQuery(bool include_exa
     FROM {METADATA_CATALOG}.ducklake_snapshot
     WHERE (%s) AND %s)",
 		                                       head_predicate, HeadSnapshotFilter(head_predicate));
+	}
+	string stats_filter;
+	if (stats_tables) {
+		stats_filter =
+		    stats_tables->empty() ? "WHERE false\n" : "WHERE table_id IN (" + GenerateIDList(*stats_tables) + ")\n";
 	}
 	return R"(
 SELECT
@@ -9262,9 +9274,8 @@ SELECT
     extra_stats)" +
 	       stats_arm_columns + R"(
 FROM {METADATA_CATALOG}.ducklake_table_stats
-LEFT JOIN {METADATA_CATALOG}.ducklake_table_column_stats
-    USING (table_id)
-ORDER BY table_id ASC NULLS FIRST;
+)" + ColumnStatsJoin(stats_filter) +
+	       stats_filter + R"(ORDER BY table_id ASC NULLS FIRST;
 	)";
 }
 
@@ -9293,10 +9304,13 @@ SnapshotChangeInfo DuckLakeMetadataManager::ParseSnapshotAndStatsAndChanges(Quer
 	return change_info;
 }
 
-string DuckLakeMetadataManager::GetSnapshotAndStatsAndChangesQuery(DuckLakeSnapshot, bool include_exactness) const {
+string
+DuckLakeMetadataManager::GetSnapshotAndStatsAndChangesQuery(DuckLakeSnapshot, bool include_exactness,
+                                                            optional_ptr<const vector<TableIndex>> stats_tables) const {
 	auto &catalog = transaction.GetCatalog();
 	return SnapshotAndStatsAndChangesQuery(include_exactness, catalog.SupportsBranching(),
-	                                       catalog.AttachedChain().Predicate(""), catalog.AttachedBranchId());
+	                                       catalog.AttachedChain().Predicate(""), catalog.AttachedBranchId(),
+	                                       stats_tables);
 }
 
 SnapshotChangeInfo DuckLakeMetadataManager::GetSnapshotAndStatsAndChanges(

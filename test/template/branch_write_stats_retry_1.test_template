@@ -39,7 +39,7 @@ FROM (SELECT (SELECT catalog_type FROM ducklake_settings('dl')) IN ('duckdb', 's
              count(*) FILTER (WHERE conflict_read) AS conflict_reads,
              count(*) FILTER (WHERE conflict_read AND q LIKE '%c.snapshot_id > % AND c.branch_id = 1 %') AS own_changes,
              count(*) FILTER (WHERE conflict_read AND q LIKE '%FROM %ducklake_table_stats LEFT JOIN %'
-                              AND q LIKE '%ducklake_table_column_stats USING (table_id) ORDER BY %') AS main_stats,
+                              AND q LIKE '% USING (table_id) WHERE table_id IN (%) ORDER BY %') AS main_stats,
              max(position) FILTER (WHERE conflict_read) AS last_read,
              max(position) FILTER (WHERE q LIKE '%SELECT next_catalog_id, next_file_id FROM %') AS id_read,
              max(position) FILTER (WHERE q LIKE '%SELECT table_id, next_row_id FROM %') AS row_read,

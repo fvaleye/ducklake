@@ -52,3 +52,21 @@ query I
 SELECT stats(i) FROM ducklake.test LIMIT 1
 ----
 <REGEX>:.*max.*84.*min.*42.*
+
+# a retried commit writes the stats of the column that it adds
+statement ok con1
+BEGIN
+
+statement ok con1
+ALTER TABLE ducklake.test ADD COLUMN j INTEGER DEFAULT 21
+
+statement ok con2
+CREATE TABLE ducklake.other(i INTEGER)
+
+statement ok con1
+COMMIT
+
+query I
+SELECT stats(j) FROM ducklake.test LIMIT 1
+----
+<REGEX>:.*max.*21.*min.*21.*

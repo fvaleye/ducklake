@@ -1,0 +1,35 @@
+# name: benchmark/micro/write/big_lake_insert_commits_retry.benchmark
+# description: Commit 20 single-row inserts that retry after a concurrent flush, in a 2110-table lake
+# group: [write]
+
+name Big Lake Insert Commits Retry
+group micro
+subgroup write
+
+require ducklake
+
+require parquet
+
+argument work big_lake_insert_retry_work
+
+include benchmark/micro/fixtures/big_lake.benchmark.in
+
+include benchmark/micro/fixtures/restore_cleanup.benchmark.in
+
+# Retries do not sleep, so the timing has no random backoff
+init
+SET ducklake_retry_wait_ms = 0;
+
+# lake2 shares the metadata catalog of lake and commits first, so each insert retries and checks for conflicts
+run
+@attach ${work} AS lake2 (METADATA_CATALOG '__ducklake_metadata_lake')
+@for i in range(20)
+BEGIN; INSERT INTO lake.inl.t_0 VALUES (@{1000 + i}, @{i}); CALL ducklake_flush_inlined_data('lake2', schema_name => 'inl', table_name => 't_@{i + 1}'); COMMIT;
+@end
+DETACH lake2;
+
+# A missed reset leaves nothing to flush, so the inserts would not retry
+result_query II
+SELECT count(*), (SELECT count(*) FROM lake.snapshots()) FROM lake.inl.t_0
+----
+28	396
