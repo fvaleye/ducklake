@@ -78,6 +78,10 @@ protected:
 		// the server's clock, as NOW() is the start of the metadata transaction
 		return "clock_timestamp()";
 	}
+	string MetadataExistsQuery() const override {
+		// the bind fails when the table is missing, so no row has to be read from the server
+		return "SELECT NULL FROM {METADATA_CATALOG}.ducklake_metadata LIMIT 0";
+	}
 	string GenerateFileListQuery(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
 	                             const FilterPushdownInfo *filter_info, const vector<DuckLakeFileListOrder> &file_order,
 	                             vector<idx_t> &runtime_filter_stats_columns, FileListType file_list_type,
