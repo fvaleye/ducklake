@@ -63,6 +63,10 @@ public:
 	}
 
 protected:
+	string MetadataExistsQuery() const override {
+		// binding the table already fails when it is missing, so no row has to come from the server
+		return "SELECT NULL FROM {METADATA_CATALOG}.ducklake_metadata LIMIT 0";
+	}
 	string GetLatestSnapshotQuery(const DuckLakeBranchChain &chain) const override;
 	string SnapshotTimeSql() const override {
 		// the server's clock, as NOW() is the start of the metadata transaction

@@ -67,6 +67,12 @@ SELECT cache_clears(), schema_loads('attach_cache_clear')
 ----
 0	1
 
+# the check for an existing lake reads no row, only the load of the settings does
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, '"ducklake_metadata"')
+----
+1
+
 statement ok
 DETACH dl
 
