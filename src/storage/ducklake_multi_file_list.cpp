@@ -190,6 +190,29 @@ void DuckLakeMultiFileList::AddFilterNodeToPushdownInfo(FilterPushdownInfo &push
 	    std::move(existing_filter->expr), std::move(column_filter.table_filter->expr)));
 }
 
+static const Expression &UnwrapOptionalFilter(const Expression &filter) {
+	auto child = ExpressionFilter::GetOptionalFilterChild(filter);
+	return child ? UnwrapOptionalFilter(*child) : filter;
+}
+
+//! Whether both have the same column filters, optional filters prune files like the others
+static bool HaveSameColumnFilters(const FilterPushdownInfo &left, const FilterPushdownInfo &right) {
+	if (left.column_filters.size() != right.column_filters.size()) {
+		return false;
+	}
+	for (auto &entry : left.column_filters) {
+		auto right_entry = right.column_filters.find(entry.first);
+		if (right_entry == right.column_filters.end()) {
+			return false;
+		}
+		auto &filter = UnwrapOptionalFilter(*entry.second.table_filter->expr);
+		if (!filter.Equals(UnwrapOptionalFilter(*right_entry->second.table_filter->expr))) {
+			return false;
+		}
+	}
+	return true;
+}
+
 unique_ptr<MultiFileList>
 DuckLakeMultiFileList::DynamicFilterPushdown(MultiFileDynamicPushdownInfo &dynamic_pushdown_info) const {
 	auto &options = dynamic_pushdown_info.options;
@@ -222,6 +245,11 @@ DuckLakeMultiFileList::DynamicFilterPushdown(MultiFileDynamicPushdownInfo &dynam
 
 	if (pushdown_info->Empty()) {
 		// no pushdown possible
+		return nullptr;
+	}
+	if (filter_info && HaveSameColumnFilters(*filter_info, *pushdown_info) &&
+	    !read_info.GetTransaction()->FilesMayHaveChanged(read_info.table_id)) {
+		// a new list would have the same files, and this one may have been read already
 		return nullptr;
 	}
 

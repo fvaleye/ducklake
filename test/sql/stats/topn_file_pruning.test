@@ -141,3 +141,52 @@ query II
 EXPLAIN ANALYZE SELECT * FROM ducklake.events ORDER BY timestamp DESC NULLS FIRST LIMIT 1
 ----
 analyzed_plan	<REGEX>:.*1,800 rows.*
+
+# a filtered query with an offset reads the table with two scans, which share one file list
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT * FROM ducklake.events WHERE user_id IN ('b', 'x') LIMIT 1 OFFSET 2
+----
+2026-01-02 00:00:02	b
+
+# where reads show concurrent commits each scan lists the files again when it starts
+query I
+SELECT COUNT(*) = CASE WHEN (SELECT catalog_type FROM settings()) = 'quack' THEN 3 ELSE 1 END
+FROM duckdb_logs_parsed('DuckLakeMetadata')
+WHERE query LIKE '%AS data_path%'
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# the plan of a compaction releases the metadata transaction, so each scan of the statement lists the files again
+query III
+SELECT *, (SELECT COUNT(*) FROM ducklake_merge_adjacent_files('ducklake', 'events'))
+FROM (SELECT * FROM ducklake.events WHERE user_id IN ('b', 'x') LIMIT 1 OFFSET 2)
+----
+2026-01-02 00:00:02	b	1
+
+query I
+SELECT COUNT(*) FROM duckdb_logs_parsed('DuckLakeMetadata')
+WHERE query LIKE '%AS data_path%' AND query LIKE '%''b''%'
+----
+3
+
+# rows that the statement deletes before it reads the table are not returned
+query II
+WITH deleted AS (DELETE FROM ducklake.events WHERE timestamp < TIMESTAMP '2026-01-02 00:00:02')
+SELECT * FROM ducklake.events WHERE user_id IN ('b', 'x') LIMIT 1 OFFSET 2
+----
+2026-01-02 00:00:04	b
+
+# the second scan has no filter on a field of a struct, so its filters are not the ones of the first
+statement ok
+CREATE TABLE ducklake.nested AS SELECT i AS id, {'kind': i % 2} AS props FROM range(10) t(i)
+
+query II
+SELECT * FROM ducklake.nested WHERE props.kind = 1 LIMIT 1 OFFSET 2
+----
+5	{'kind': 1}
