@@ -168,6 +168,18 @@ SELECT i FROM ducklake.t7
 1
 2
 
+# sort_strategy applies to the CTAS rows
+statement ok
+CREATE TABLE ducklake.t7_hilbert SORTED BY (i, j) WITH (sort_strategy = 'hilbert', data_inlining_row_limit = 0) AS SELECT i, j FROM range(2) t(i), range(2) u(j)
+
+query II
+SELECT i, j FROM ducklake.t7_hilbert
+----
+0	0
+0	1
+1	1
+1	0
+
 statement ok
 CREATE TABLE ducklake.t8(i INTEGER) SORTED BY (i) WITH (data_inlining_row_limit = 0)
 

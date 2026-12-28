@@ -252,7 +252,7 @@ public:
 //// Compaction Command Generator
 ////===--------------------------------------------------------------------===//
 static string GetFlushSortOrderSQL(ClientContext &context, DuckLakeTransaction &transaction, Binder &binder,
-                                   const DuckLakeTableEntry &table) {
+                                   const DuckLakeTableEntry &table, bool &sort_by_hilbert_curve) {
 	// use the latest sort setting, including one set earlier in this transaction
 	auto &latest_table = DuckLakeCompactor::GetLatestTableEntry(transaction, table);
 	auto sort_data = latest_table.GetSortData();
@@ -269,7 +269,10 @@ static string GetFlushSortOrderSQL(ClientContext &context, DuckLakeTransaction &
 			return string();
 		}
 	}
-	return DuckLakeSort::BuildSortOrderSQL(context, bound_orders, latest_table, table);
+	auto &catalog = latest_table.ParentCatalog().Cast<DuckLakeCatalog>();
+	sort_by_hilbert_curve =
+	    DuckLakeSort::FitsHilbertCurve(bound_orders.size()) && catalog.SortByHilbertCurve(latest_table);
+	return DuckLakeSort::BuildSortOrderSQL(context, bound_orders, latest_table, table, sort_by_hilbert_curve);
 }
 
 static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, DuckLakeCatalog &catalog,
@@ -282,7 +285,8 @@ static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, 
 	}
 	auto &table = *table_entry;
 
-	auto sort_order_sql = GetFlushSortOrderSQL(context, transaction, binder, table);
+	bool sort_by_hilbert_curve = false;
+	auto sort_order_sql = GetFlushSortOrderSQL(context, transaction, binder, table, sort_by_hilbert_curve);
 	optional_idx partition_id;
 	auto partition_data = table.GetPartitionData();
 	if (partition_data) {
@@ -296,6 +300,7 @@ static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, 
 	    [&](DuckLakeFunctionInfo &read_info) {
 		    read_info.scan_type = DuckLakeScanType::SCAN_FOR_FLUSH;
 		    read_info.flush_sort_order_sql = sort_order_sql;
+		    read_info.flush_sort_ranks_rows = sort_by_hilbert_curve;
 		    return make_uniq<DuckLakeMultiFileList>(read_info, inlined_table);
 	    },
 	    copy);

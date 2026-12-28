@@ -1596,6 +1596,10 @@ bool DuckLakeCatalog::SortOnInsert(const DuckLakeOptionScope &scope) const {
 	return GetConfigOption<string>("sort_on_insert", scope, "true") == "true";
 }
 
+bool DuckLakeCatalog::SortByHilbertCurve(const DuckLakeOptionScope &scope) const {
+	return GetConfigOption<string>("sort_strategy", scope, "linear") == "hilbert";
+}
+
 bool DuckLakeCatalog::AutoCompactEnabled(const DuckLakeOptionScope &scope) const {
 	return GetConfigOption<string>("auto_compact", {scope.schema_id, scope.table_id}, "true") == "true";
 }

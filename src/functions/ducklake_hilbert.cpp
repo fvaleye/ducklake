@@ -1,11 +1,10 @@
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "storage/ducklake_sort_data.hpp"
 
 namespace duckdb {
 
-//! The bits of a position on the curve, which the coordinates share
-static constexpr idx_t HILBERT_POSITION_BITS = 64;
 static constexpr idx_t MAX_COORDINATE_BITS = 32;
 
 //! All bits set when the bit of a value at a level is set, to select without a branch that the data decides
@@ -61,9 +60,9 @@ static uint64_t ToCoordinate(double value, idx_t bits) {
 
 static unique_ptr<FunctionData> HilbertBind(BindScalarFunctionInput &input) {
 	const idx_t dimensions = input.GetArguments().size();
-	if (dimensions > HILBERT_POSITION_BITS) {
-		throw BinderException("ducklake_hilbert supports at most %d coordinates, got %d", HILBERT_POSITION_BITS,
-		                      dimensions);
+	if (dimensions > DuckLakeSort::HILBERT_POSITION_BITS) {
+		throw BinderException("ducklake_hilbert supports at most %d coordinates, got %d",
+		                      DuckLakeSort::HILBERT_POSITION_BITS, dimensions);
 	}
 	return nullptr;
 }
@@ -71,7 +70,7 @@ static unique_ptr<FunctionData> HilbertBind(BindScalarFunctionInput &input) {
 static void HilbertFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	const idx_t dimensions = args.ColumnCount();
 	const idx_t count = args.size();
-	const idx_t bits = MinValue<idx_t>(HILBERT_POSITION_BITS / dimensions, MAX_COORDINATE_BITS);
+	const idx_t bits = MinValue<idx_t>(DuckLakeSort::HILBERT_POSITION_BITS / dimensions, MAX_COORDINATE_BITS);
 
 	vector<VectorIterator<double>> coordinates;
 	for (auto &coordinate : args.data) {

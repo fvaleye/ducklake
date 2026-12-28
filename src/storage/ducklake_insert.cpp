@@ -25,6 +25,7 @@
 #include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
 #include "duckdb/common/bind_helpers.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
+#include "duckdb/execution/operator/aggregate/physical_window.hpp"
 #include "duckdb/execution/operator/persistent/copy_batch_slicer.hpp"
 #include "duckdb/execution/operator/join/physical_join.hpp"
 #include "duckdb/execution/operator/order/physical_order.hpp"
@@ -970,7 +971,7 @@ private:
 //! Wrap the pipeline in an ORDER BY on the sort keys, usable before the table entry exists (CTAS)
 static void PlanInsertSort(ClientContext &context, PhysicalPlanGenerator &planner, DuckLakeInsertPipeline &pipeline,
                            SchemaCatalogEntry &schema, const ColumnList &columns, const Identifier &table_name,
-                           const DuckLakeSort &sort_data) {
+                           const DuckLakeSort &sort_data, bool sort_by_hilbert_curve) {
 	auto &plan = pipeline.root.get();
 	auto binder = Binder::CreateBinder(context);
 	TableIndex table_index(0);
@@ -1009,10 +1010,29 @@ static void PlanInsertSort(ClientContext &context, PhysicalPlanGenerator &planne
 		resolver.VisitExpression(&order.expression);
 	}
 
+	reference<PhysicalOperator> sort_input = plan;
+	if (sort_by_hilbert_curve && DuckLakeSort::FitsHilbertCurve(orders.size())) {
+		vector<unique_ptr<Expression>> ranks;
+		for (auto &order : orders) {
+			// a window operator ranks by a single order, and appends the rank to its input
+			auto window_types = sort_input.get().types;
+			ranks.push_back(make_uniq<BoundReferenceExpression>(LogicalType::DOUBLE, window_types.size()));
+			window_types.push_back(LogicalType::DOUBLE);
+			vector<unique_ptr<Expression>> rank;
+			rank.push_back(DuckLakeSort::RankRows(context, std::move(order)));
+			auto &window = planner.Make<PhysicalWindow>(context, std::move(window_types), std::move(rank),
+			                                            plan.estimated_cardinality);
+			window.children.push_back(sort_input);
+			sort_input = window;
+		}
+		orders.clear();
+		orders.push_back(DuckLakeSort::OrderByHilbertCurve(context, std::move(ranks)));
+	}
+	// the sort returns the columns of the insert only
 	auto projection_map = PhysicalJoin::FillProjectionMap(plan, {});
 	auto &order_op = planner.Make<PhysicalOrder>(plan.types, std::move(orders), std::move(projection_map),
 	                                             plan.estimated_cardinality);
-	order_op.children.push_back(plan);
+	order_op.children.push_back(sort_input);
 	pipeline.root = order_op;
 	pipeline.sorted = true;
 }
@@ -1021,10 +1041,10 @@ DuckLakeInsertPipeline DuckLakeInsert::PlanInsertPipeline(ClientContext &context
                                                           PhysicalOperator &plan, SchemaCatalogEntry &schema,
                                                           const ColumnList &columns, const Identifier &table_name,
                                                           optional_ptr<DuckLakeSort> sort_data, bool sort_on_insert,
-                                                          idx_t data_inlining_row_limit) {
+                                                          bool sort_by_hilbert_curve, idx_t data_inlining_row_limit) {
 	DuckLakeInsertPipeline result {plan, nullptr, false};
 	if (sort_data && sort_on_insert) {
-		PlanInsertSort(context, planner, result, schema, columns, table_name, *sort_data);
+		PlanInsertSort(context, planner, result, schema, columns, table_name, *sort_data, sort_by_hilbert_curve);
 	}
 	if (data_inlining_row_limit > 0) {
 		auto &inline_data =
@@ -1033,7 +1053,7 @@ DuckLakeInsertPipeline DuckLakeInsert::PlanInsertPipeline(ClientContext &context
 		result.root = inline_data;
 		// with sort_on_insert off only the Parquet bound overflow rows are sorted, after inlining
 		if (sort_data && !sort_on_insert) {
-			PlanInsertSort(context, planner, result, schema, columns, table_name, *sort_data);
+			PlanInsertSort(context, planner, result, schema, columns, table_name, *sort_data, sort_by_hilbert_curve);
 		}
 	}
 	return result;
@@ -1108,7 +1128,8 @@ PhysicalOperator &DuckLakeCatalog::PlanInsert(ClientContext &context, PhysicalPl
 	auto &verified_plan = DuckLakeVerifyNotNull::Plan(planner, ducklake_table, *plan);
 	auto pipeline = DuckLakeInsert::PlanInsertPipeline(
 	    context, planner, verified_plan, ducklake_table.schema, ducklake_table.GetColumns(), ducklake_table.name,
-	    ducklake_table.GetSortData(), SortOnInsert(ducklake_table), GetInliningLimit(context, ducklake_table));
+	    ducklake_table.GetSortData(), SortOnInsert(ducklake_table), SortByHilbertCurve(ducklake_table),
+	    GetInliningLimit(context, ducklake_table));
 
 	DuckLakeCopyInput copy_input(context, ducklake_table);
 	copy_input.ordered_input = pipeline.sorted;
@@ -1143,7 +1164,7 @@ PhysicalOperator &DuckLakeCatalog::PlanCreateTableAs(ClientContext &context, Phy
 	DuckLakeOptionScope scope(duck_schema.GetSchemaId(), TableIndex(), &table_options);
 	auto pipeline = DuckLakeInsert::PlanInsertPipeline(
 	    context, planner, plan, op.schema, columns, create_info.GetTableName(), sort_data.get(), SortOnInsert(scope),
-	    GetInliningLimit(context, create_info.GetTableName(), scope, columns));
+	    SortByHilbertCurve(scope), GetInliningLimit(context, create_info.GetTableName(), scope, columns));
 
 	DuckLakeTypes::CheckSupportedTypes(columns, GetDuckLakeVersion());
 	auto table_uuid = duck_transaction.GenerateUUID();

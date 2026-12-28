@@ -3,11 +3,16 @@
 #include "storage/ducklake_table_entry.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/exception_format_value.hpp"
+#include "duckdb/function/builtin_function_lookup.hpp"
+#include "duckdb/function/window/ranking_functions.hpp"
+#include "duckdb/function/window_function.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/planner/bound_expression_sql_exporter.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 
 namespace duckdb {
 
@@ -37,8 +42,8 @@ static void MapToInlinedColumns(unique_ptr<ParsedExpression> &expr, const DuckLa
 }
 
 string DuckLakeSort::BuildSortOrderSQL(ClientContext &context, const vector<BoundOrderByNode> &orders,
-                                       const DuckLakeTableEntry &current_table,
-                                       const DuckLakeTableEntry &inlined_table) {
+                                       const DuckLakeTableEntry &current_table, const DuckLakeTableEntry &inlined_table,
+                                       bool sort_by_hilbert_curve) {
 	BoundExpressionSQLExportContext export_context;
 	export_context.client_context = &context;
 	export_context.resolve_binding = [&](const ColumnBinding &binding) -> optional<ResolvedSQLColumnReference> {
@@ -58,11 +63,25 @@ string DuckLakeSort::BuildSortOrderSQL(ClientContext &context, const vector<Boun
 		}
 		auto expression = std::move(exported.GetValue());
 		MapToInlinedColumns(expression, current_table, inlined_table);
-		result += expression->ToString();
-		result += (order.type == OrderType::ASCENDING) ? " ASC" : " DESC";
-		result += (order.null_order == OrderByNullType::NULLS_FIRST) ? " NULLS FIRST" : " NULLS LAST";
+		auto key = expression->ToString();
+		key += (order.type == OrderType::ASCENDING) ? " ASC" : " DESC";
+		key += (order.null_order == OrderByNullType::NULLS_FIRST) ? " NULLS FIRST" : " NULLS LAST";
+		result += sort_by_hilbert_curve ? "percent_rank() OVER (ORDER BY " + key + ")" : key;
 	}
-	return result;
+	return sort_by_hilbert_curve ? "ducklake_hilbert(" + result + ") ASC NULLS LAST" : result;
+}
+
+unique_ptr<Expression> DuckLakeSort::RankRows(ClientContext &context, BoundOrderByNode key) {
+	auto rank = GetBuiltinWindowFunction(context, PercentRankFun::Name, {})->Bind(context);
+	rank->OrderByMutable().push_back(std::move(key));
+	rank->WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
+	rank->WindowEndMutable() = WindowBoundary::CURRENT_ROW_RANGE;
+	return std::move(rank);
+}
+
+BoundOrderByNode DuckLakeSort::OrderByHilbertCurve(ClientContext &context, vector<unique_ptr<Expression>> ranks) {
+	return BoundOrderByNode(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+	                        BindBuiltinScalarFunction(context, "ducklake_hilbert", std::move(ranks)));
 }
 
 } // namespace duckdb

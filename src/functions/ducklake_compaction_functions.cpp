@@ -24,6 +24,7 @@
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/planner/expression_binder/order_binder.hpp"
@@ -531,8 +532,29 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique
 	// Resolve types for the input plan (could be LogicalGet or LogicalProjection)
 	plan->ResolveOperatorTypes();
 
+	vector<ProjectionIndex> sorted_columns;
+	auto &catalog = latest_table.ParentCatalog().Cast<DuckLakeCatalog>();
+	if (DuckLakeSort::FitsHilbertCurve(orders.size()) && catalog.SortByHilbertCurve(latest_table)) {
+		auto window = make_uniq<LogicalWindow>(binder.GenerateTableIndex(), optional_idx());
+		vector<unique_ptr<Expression>> ranks;
+		for (auto &order : orders) {
+			ColumnBinding rank(window->window_index, ProjectionIndex(window->expressions.size()));
+			ranks.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::DOUBLE, rank));
+			window->expressions.push_back(DuckLakeSort::RankRows(binder.context, std::move(order)));
+		}
+		window->AddChild(std::move(plan));
+		plan = std::move(window);
+		orders.clear();
+		orders.push_back(DuckLakeSort::OrderByHilbertCurve(binder.context, std::move(ranks)));
+		// the sort drops the ranks again
+		for (auto column : ProjectionIndex::GetIndexes(bindings.size())) {
+			sorted_columns.push_back(column);
+		}
+	}
+
 	// Create the LogicalOrder operator
 	auto order = make_uniq<LogicalOrder>(std::move(orders));
+	order->projection_map = std::move(sorted_columns);
 	order->children.push_back(std::move(plan));
 	return LogicalProjection::CreateIdentity(binder.GenerateTableIndex(), std::move(order));
 }

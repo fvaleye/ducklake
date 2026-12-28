@@ -260,6 +260,8 @@ public:
 	                       const ColumnList &columns);
 	//! Whether inserts in this scope sort their data according to SORTED BY (the sort_on_insert option)
 	bool SortOnInsert(const DuckLakeOptionScope &scope) const;
+	//! Whether the sort keys in this scope cluster the rows along a Hilbert curve (the sort_strategy option)
+	bool SortByHilbertCurve(const DuckLakeOptionScope &scope) const;
 	//! Pending table options are not consulted
 	bool AutoCompactEnabled(const DuckLakeOptionScope &scope = DuckLakeOptionScope()) const;
 	//! Throws when the catalog is attached at a snapshot or in read-only mode

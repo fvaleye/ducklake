@@ -938,7 +938,7 @@ public:
 	virtual unique_ptr<QueryResult> ReadAllInlinedDataForFlush(DuckLakeSnapshot snapshot,
 	                                                           const Identifier &inlined_table_name,
 	                                                           const DuckLakeTableEntry &table,
-	                                                           const string &sort_order_sql,
+	                                                           const string &sort_order_sql, bool sort_ranks_rows,
 	                                                           const vector<string> &columns_to_read);
 	//! The deleted versions of the inlined rows that a flush writes, the ends of other branches on them rehomed
 	virtual DuckLakeDeletedRowVersions GetDeletedInlinedRowVersions(DuckLakeTableEntry &table,

@@ -1,0 +1,160 @@
+# name: test/sql/sorted_table/insert_sorted_hilbert.test
+# description: the sort_strategy option makes INSERT order the rows along the Hilbert curve of the sort keys
+# group: [sorted_table]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/insert_sorted_hilbert', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+SET threads=1
+
+statement error
+CALL ducklake.set_option('sort_strategy', 'zorder')
+----
+Unsupported sort strategy "zorder", supported options are linear, hilbert
+
+statement ok
+CALL ducklake.set_option('sort_strategy', 'hilbert')
+
+statement ok
+CREATE TABLE ducklake.grid (a INTEGER, b INTEGER)
+
+statement ok
+ALTER TABLE ducklake.grid SET SORTED BY (a, b)
+
+statement ok
+INSERT INTO ducklake.grid SELECT a, b FROM range(4) t(a), range(4) u(b)
+
+# every row is next to the row before it on both keys
+query II
+SELECT a, b FROM ducklake.grid
+----
+0	0
+1	0
+1	1
+0	1
+0	2
+0	3
+1	3
+1	2
+2	2
+2	3
+3	3
+3	2
+3	1
+2	1
+2	0
+3	0
+
+# the keys are ranked in their own direction and null order, whatever their type
+statement ok
+CREATE TABLE ducklake.names (a VARCHAR, b INTEGER)
+
+statement ok
+ALTER TABLE ducklake.names SET SORTED BY (a DESC, b NULLS FIRST)
+
+statement ok
+INSERT INTO ducklake.names
+SELECT a, b FROM (VALUES ('ant'), ('bee'), ('cat'), ('dog')) t(a), (VALUES (NULL), (1), (2), (3)) u(b)
+
+query II
+SELECT a, b FROM ducklake.names
+----
+dog	NULL
+cat	NULL
+cat	1
+dog	1
+dog	2
+dog	3
+cat	3
+cat	2
+bee	2
+bee	3
+ant	3
+ant	2
+ant	1
+bee	1
+bee	NULL
+ant	NULL
+
+# the option of a table wins over the option of the catalog
+statement ok
+CREATE TABLE ducklake.linear_grid (a INTEGER, b INTEGER)
+
+statement ok
+ALTER TABLE ducklake.linear_grid SET SORTED BY (a, b)
+
+statement ok
+CALL ducklake.set_option('sort_strategy', 'linear', table_name => 'linear_grid')
+
+statement ok
+INSERT INTO ducklake.linear_grid SELECT a, b FROM range(2) t(a), range(2) u(b) ORDER BY b DESC, a DESC
+
+query II
+SELECT a, b FROM ducklake.linear_grid
+----
+0	0
+0	1
+1	0
+1	1
+
+# more keys than a position has bits keep the linear order
+statement ok
+CREATE TABLE ducklake.wide AS
+SELECT * FROM (PIVOT (SELECT 'c' || i AS name, 0 AS v FROM range(65) t(i)) ON name USING first(v)) LIMIT 0
+
+statement ok
+ALTER TABLE ducklake.wide SET SORTED BY (
+	c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24,
+	c25, c26, c27, c28, c29, c30, c31, c32, c33, c34, c35, c36, c37, c38, c39, c40, c41, c42, c43, c44, c45, c46, c47,
+	c48, c49, c50, c51, c52, c53, c54, c55, c56, c57, c58, c59, c60, c61, c62, c63, c64
+)
+
+statement ok
+INSERT INTO ducklake.wide BY NAME SELECT 1 - i AS c0, i AS c64 FROM range(2) t(i)
+
+query II
+SELECT c0, c64 FROM ducklake.wide
+----
+0	1
+1	0
+
+# the statistics of a row group bound every key, where a linear sort only bounds the first one
+statement ok
+CALL ducklake.set_option('parquet_row_group_size', 2048)
+
+statement ok
+CREATE TABLE ducklake.wide_grid (a INTEGER, b INTEGER)
+
+statement ok
+ALTER TABLE ducklake.wide_grid SET SORTED BY (a, b)
+
+statement ok
+INSERT INTO ducklake.wide_grid SELECT a, b FROM range(128) t(a), range(128) u(b)
+
+query IIIII
+SELECT row_group_id,
+       max(CASE WHEN path_in_schema = 'a' THEN stats_min_value::INTEGER END) AS a_min,
+       max(CASE WHEN path_in_schema = 'a' THEN stats_max_value::INTEGER END) AS a_max,
+       max(CASE WHEN path_in_schema = 'b' THEN stats_min_value::INTEGER END) AS b_min,
+       max(CASE WHEN path_in_schema = 'b' THEN stats_max_value::INTEGER END) AS b_max
+FROM parquet_metadata('{DATA_PATH}/insert_sorted_hilbert/main/wide_grid/*.parquet')
+GROUP BY row_group_id
+ORDER BY row_group_id
+----
+0	0	63	0	31
+1	0	63	32	63
+2	0	31	64	127
+3	32	63	64	127
+4	64	95	64	127
+5	96	127	64	127
+6	64	127	32	63
+7	64	127	0	31

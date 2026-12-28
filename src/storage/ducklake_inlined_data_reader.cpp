@@ -198,7 +198,8 @@ void DuckLakeInlinedDataReader::PrepareScan(ClientContext &context, GlobalTableF
 				break;
 			case DuckLakeScanType::SCAN_FOR_FLUSH:
 				query_result = metadata_manager.ReadAllInlinedDataForFlush(
-				    read_info.snapshot, table_name, read_info.table, read_info.flush_sort_order_sql, columns_to_read);
+				    read_info.snapshot, table_name, read_info.table, read_info.flush_sort_order_sql,
+				    read_info.flush_sort_ranks_rows, columns_to_read);
 				break;
 			default:
 				throw InternalException("Unknown DuckLake scan type");

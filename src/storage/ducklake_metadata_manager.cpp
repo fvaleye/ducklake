@@ -8190,16 +8190,15 @@ FROM (SELECT inlined_data.*, inlined_data_end.end_snapshot AS %s
 	                              col_names.end_snapshot);
 }
 
-unique_ptr<QueryResult> DuckLakeMetadataManager::ReadAllInlinedDataForFlush(DuckLakeSnapshot snapshot,
-                                                                            const Identifier &inlined_table_name,
-                                                                            const DuckLakeTableEntry &table,
-                                                                            const string &sort_order_sql,
-                                                                            const vector<string> &columns_to_read) {
+unique_ptr<QueryResult>
+DuckLakeMetadataManager::ReadAllInlinedDataForFlush(DuckLakeSnapshot snapshot, const Identifier &inlined_table_name,
+                                                    const DuckLakeTableEntry &table, const string &sort_order_sql,
+                                                    bool sort_ranks_rows, const vector<string> &columns_to_read) {
 	auto projection = GetProjection(columns_to_read);
 	auto col_names = InlinedColNames();
 	auto order = InlinedFlushOrder(sort_order_sql);
 	auto source = InlinedFlushSource(inlined_table_name, table);
-	if (!sort_order_sql.empty()) {
+	if (!sort_order_sql.empty() && !sort_ranks_rows) {
 		// a window ORDER BY binds the source columns, never the projection aliases
 		order = "ROW_NUMBER() OVER (ORDER BY " + order + ") ASC";
 	}

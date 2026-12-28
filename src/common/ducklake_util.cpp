@@ -783,6 +783,17 @@ static string ParseBoolean(ClientContext &context, const string &, const Value &
 	return DuckLakeUtil::BoolLiteral(val.CastAs(context, LogicalType::BOOLEAN).GetValue<bool>());
 }
 
+static string ParseSortStrategy(ClientContext &, const string &, const Value &val) {
+	auto strategy = val.DefaultCastAs(LogicalType::VARCHAR).GetValue<string>();
+	vector<string> supported_strategies {"linear", "hilbert"};
+	if (StringUtil::CIFind(supported_strategies, strategy) == DConstants::INVALID_INDEX) {
+		auto supported = StringUtil::Join(supported_strategies, ", ");
+		throw NotImplementedException("Unsupported sort strategy \"%s\", supported options are %s", strategy,
+		                              supported);
+	}
+	return StringUtil::Lower(strategy);
+}
+
 //! resolved against the table by the caller
 static string ParseSkippedStatsColumns(ClientContext &, const string &, const Value &) {
 	return string();
@@ -832,6 +843,10 @@ static constexpr DuckLakeOptionDefinition DUCKLAKE_OPTIONS[] = {
      "positional delete files (parquet), encrypted catalogs always write parquet",
      ParseBoolean},
     {"sort_on_insert", "Whether to sort data on INSERT according to SET SORTED BY (default: true)", ParseBoolean},
+    {"sort_strategy",
+     "How the SET SORTED BY keys order the rows: linear (default) sorts by each key in turn, hilbert clusters on "
+     "all keys along a Hilbert curve",
+     ParseSortStrategy},
     {"skip_stats_columns", "Columns for which min/max bounds are not recorded (counts are still recorded)",
      ParseSkippedStatsColumns},
 };
