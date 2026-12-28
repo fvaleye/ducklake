@@ -18,6 +18,7 @@ namespace duckdb {
 
 ScalarFunction DuckLakeUncallableMacroFunction();
 ScalarFunction DuckLakeMurmur3Function();
+ScalarFunction DuckLakeHilbertFunction();
 ScalarFunction DuckLakeUnreadableMacroDefaultFunction();
 
 //! Refuses NULL for a setting that has a default value
@@ -182,6 +183,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// Register murmur3_32 scalar function for Iceberg-compatible bucket partitioning
 	loader.RegisterFunction(DuckLakeMurmur3Function());
+	loader.RegisterFunction(DuckLakeHilbertFunction());
 	loader.RegisterFunction(DuckLakeUnreadableMacroDefaultFunction());
 }
 

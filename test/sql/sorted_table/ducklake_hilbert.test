@@ -1,0 +1,68 @@
+# name: test/sql/sorted_table/ducklake_hilbert.test
+# description: ducklake_hilbert returns the position of a point on the Hilbert curve
+# group: [sorted_table]
+
+require ducklake
+
+# the center of a cell of the grid that a coordinate of this many bits forms
+statement ok
+CREATE MACRO cell(i, bits) AS (i + 0.5) / pow(2, bits)
+
+# two dimensions: the curve visits every cell of the grid once, and each step moves to a neighboring cell
+query IIIII
+SELECT count(DISTINCT position), min(position), max(position), min(step), max(step)
+FROM (
+	SELECT position, abs(x - lag(x) OVER curve) + abs(y - lag(y) OVER curve) AS step
+	FROM (SELECT x, y, ducklake_hilbert(cell(x, 32), cell(y, 32)) AS position FROM range(16) t(x), range(16) u(y))
+	WINDOW curve AS (ORDER BY position)
+)
+----
+256	0	255	1	1
+
+# three dimensions
+query IIIII
+SELECT count(DISTINCT position), min(position), max(position), min(step), max(step)
+FROM (
+	SELECT position, abs(x - lag(x) OVER curve) + abs(y - lag(y) OVER curve) + abs(z - lag(z) OVER curve) AS step
+	FROM (
+		SELECT x, y, z, ducklake_hilbert(cell(x, 21), cell(y, 21), cell(z, 21)) AS position
+		FROM range(8) t(x), range(8) u(y), range(8) v(z)
+	)
+	WINDOW curve AS (ORDER BY position)
+)
+----
+512	0	511	1	1
+
+# the curve starts at the origin and ends at the far end of the first dimension
+query II
+SELECT ducklake_hilbert(0, 0), ducklake_hilbert(1, 0)
+----
+0	18446744073709551615
+
+# coordinates outside of 0 to 1 are clamped
+query II
+SELECT ducklake_hilbert(-3, 'nan'::DOUBLE) = ducklake_hilbert(0, 0), ducklake_hilbert(7, 0) = ducklake_hilbert(1, 0)
+----
+true	true
+
+query I
+SELECT ducklake_hilbert(x, y) FROM (VALUES (0.0, 0.0), (0.5, NULL), (NULL, 0.5)) t(x, y)
+----
+0
+NULL
+NULL
+
+# 33 coordinates have one bit each, which tells the halves of every coordinate apart
+query I
+SELECT ducklake_hilbert(*COLUMNS(* EXCLUDE (half))) > 0
+FROM (PIVOT (SELECT half, i, half * 0.5 + 0.25 AS x FROM range(2) t(half), range(33) u(i)) ON i USING first(x))
+ORDER BY half
+----
+false
+true
+
+# a position has 64 bits, which more than 64 coordinates cannot share
+statement error
+SELECT ducklake_hilbert(*COLUMNS(*)) FROM (PIVOT (SELECT i, 0.5 AS x FROM range(65) t(i)) ON i USING first(x))
+----
+supports at most 64 coordinates
