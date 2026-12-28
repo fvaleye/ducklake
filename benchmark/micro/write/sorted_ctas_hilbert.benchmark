@@ -1,0 +1,33 @@
+# name: benchmark/micro/write/sorted_ctas_hilbert.benchmark
+# description: CREATE TABLE AS of 5M rows clustered on two sort keys along a Hilbert curve into 4MB target files
+# group: [write]
+
+name Sorted CTAS Hilbert
+group micro
+subgroup write
+
+require ducklake
+
+require parquet
+
+argument work sorted_ctas_hilbert_work
+
+include benchmark/micro/fixtures/sorted.benchmark.in
+
+include benchmark/micro/fixtures/restore_cleanup.benchmark.in
+
+# The new table has no options yet, so the session setting picks its file size
+run
+SET ducklake_target_file_size = '4MB';
+CREATE TABLE lake.ctas SORTED BY (k, j) WITH (sort_strategy = 'hilbert') AS
+SELECT (i * 7919) % 5000000 AS k, (i * 104729) % 5000000 AS j, 'v' || i AS v, i * 0.5 AS x FROM range(5000000) t(i);
+RESET ducklake_target_file_size;
+
+# A lookup on either key must skip most files, where a linear sort reads every file for the second key
+result_query III
+WITH ranges AS (SELECT min(k) AS k_lo, max(k) AS k_hi, min(j) AS j_lo, max(j) AS j_hi FROM lake.ctas GROUP BY filename)
+SELECT (SELECT count(*) FROM lake.ctas),
+count(*) FILTER (WHERE 1234567 BETWEEN k_lo AND k_hi) * 2 < count(*),
+count(*) FILTER (WHERE 1234567 BETWEEN j_lo AND j_hi) * 2 < count(*) FROM ranges
+----
+5000000	true	true
