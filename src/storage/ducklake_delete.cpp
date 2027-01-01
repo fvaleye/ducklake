@@ -345,8 +345,9 @@ DuckLakeDelete::DuckLakeDelete(PhysicalPlan &physical_plan, DuckLakeTableEntry &
 //===--------------------------------------------------------------------===//
 class DuckLakeDeleteLocalState : public LocalSinkState {
 public:
-	optional_idx current_file_index;
-	vector<idx_t> file_row_numbers;
+	//! A join can return rows that alternate between files
+	unordered_map<idx_t, vector<idx_t>> file_row_numbers;
+	idx_t row_count = 0;
 	unordered_map<idx_t, string> filenames;
 };
 
@@ -359,20 +360,23 @@ public:
 	unordered_map<idx_t, string> filenames;
 
 	void Flush(ClientContext &context, DuckLakeDeleteLocalState &local_state) {
-		auto &local_entry = local_state.file_row_numbers;
-		if (local_entry.empty()) {
-			return;
-		}
 		lock_guard<mutex> guard(lock);
-		auto deleted_row_idx = local_state.current_file_index.GetIndex();
-		auto global_entry = deleted_rows.find(deleted_row_idx);
+		for (auto &entry : local_state.file_row_numbers) {
+			AppendRows(context, entry.first, entry.second);
+		}
+		local_state.file_row_numbers.clear();
+		local_state.row_count = 0;
+	}
+
+	void AppendRows(ClientContext &context, idx_t file_index, vector<idx_t> &row_numbers) {
+		auto global_entry = deleted_rows.find(file_index);
 		vector<LogicalType> row_id_types {LogicalType::UBIGINT};
 
 		optional_ptr<ColumnDataCollection> deleted_row_collection;
 		if (global_entry == deleted_rows.end()) {
 			auto collection = make_uniq<ColumnDataCollection>(context, row_id_types);
 			deleted_row_collection = collection.get();
-			deleted_rows[deleted_row_idx] = std::move(collection);
+			deleted_rows[file_index] = std::move(collection);
 		} else {
 			deleted_row_collection = global_entry->second.get();
 		}
@@ -380,14 +384,13 @@ public:
 		deleted_row_collection->InitializeAppend(append_state);
 		DataChunk file_row_id_chunk;
 		file_row_id_chunk.InitializeEmpty(row_id_types);
-		for (idx_t offset = 0; offset < local_entry.size(); offset += STANDARD_VECTOR_SIZE) {
-			auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, local_entry.size() - offset);
+		for (idx_t offset = 0; offset < row_numbers.size(); offset += STANDARD_VECTOR_SIZE) {
+			auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, row_numbers.size() - offset);
 			file_row_id_chunk.data[0].Reference(
-			    Vector(LogicalType::UBIGINT, data_ptr_cast(local_entry.data() + offset), count));
+			    Vector(LogicalType::UBIGINT, data_ptr_cast(row_numbers.data() + offset), count));
 			file_row_id_chunk.SetChildCardinality(count);
 			deleted_row_collection->Append(append_state, file_row_id_chunk);
 		}
-		local_entry.clear();
 	}
 
 	void FinalFlush(ClientContext &context, DuckLakeDeleteLocalState &local_state) {
@@ -418,16 +421,17 @@ SinkResultType DuckLakeDelete::Sink(ExecutionContext &context, DataChunk &chunk,
 	auto file_names = chunk.data[row_id_indexes[0]].Values<string_t>();
 	auto file_indexes = chunk.data[row_id_indexes[1]].Values<uint64_t>();
 	auto file_row_numbers = chunk.data[row_id_indexes[2]].Values<int64_t>();
+	optional_idx current_file_index;
+	optional_ptr<vector<idx_t>> current_rows;
 	for (idx_t i = 0; i < chunk.size(); i++) {
 		auto file_index_entry = file_indexes[i];
 		if (!file_index_entry.IsValid()) {
 			throw InternalException("File index cannot be NULL!");
 		}
 		auto file_index = file_index_entry.GetValue();
-		if (!local_state.current_file_index.IsValid() || file_index != local_state.current_file_index.GetIndex()) {
-			// file has changed - flush
-			global_state.Flush(context.client, local_state);
-			local_state.current_file_index = file_index;
+		if (!current_file_index.IsValid() || file_index != current_file_index.GetIndex()) {
+			current_file_index = file_index;
+			current_rows = local_state.file_row_numbers[file_index];
 			// insert the file name for the file if it has not yet been inserted
 			auto entry = local_state.filenames.find(file_index);
 			if (entry == local_state.filenames.end()) {
@@ -460,10 +464,11 @@ SinkResultType DuckLakeDelete::Sink(ExecutionContext &context, DataChunk &chunk,
 				local_state.filenames.emplace(file_index, std::move(file_path));
 			}
 		}
-		local_state.file_row_numbers.push_back(file_row_numbers.GetValueUnsafe(i));
+		current_rows->push_back(file_row_numbers.GetValueUnsafe(i));
 	}
+	local_state.row_count += chunk.size();
 	// only the global state counts against memory_limit
-	if (local_state.file_row_numbers.size() >= DEFAULT_ROW_GROUP_SIZE) {
+	if (local_state.row_count >= DEFAULT_ROW_GROUP_SIZE) {
 		global_state.Flush(context.client, local_state);
 	}
 	return SinkResultType::NEED_MORE_INPUT;

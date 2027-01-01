@@ -1,0 +1,37 @@
+# name: benchmark/micro/write/delete_using_alternating_files.benchmark
+# description: DELETE USING of 50% of TPC-H lineitem SF0.5 that alternates between data files, excluding the commit
+# group: [write]
+
+name Delete Using Alternating Files
+group micro
+subgroup write
+
+require ducklake
+
+require parquet
+
+require tpch
+
+argument lake dml
+
+argument work delete_using_work
+
+include benchmark/micro/fixtures/tpch05.benchmark.in
+
+# The source is larger than the filtered table, so the join returns the rows in the scattered order of the source
+run
+BEGIN;
+DELETE FROM lake.lineitem USING range(3000000) t(i) WHERE l_orderkey = i * 7919 % 3000000 + 1 AND l_orderkey % 2 = 0;
+
+cleanup
+@rollback ${lake}_pristine TO ${work}
+
+# A committed delete leaves nothing to delete in the next run
+result_query III
+SELECT Count = (SELECT count(*) FROM src.lineitem WHERE l_orderkey % 2 = 0),
+(SELECT count(*) FROM lake.lineitem) = (SELECT count(*) FROM src.lineitem WHERE l_orderkey % 2 = 1),
+(SELECT sum(hash(*COLUMNS(*))) FROM lake.lineitem)
+= (SELECT sum(hash(*COLUMNS(*))) FROM src.lineitem WHERE l_orderkey % 2 = 1)
+FROM __answer
+----
+true	true	true

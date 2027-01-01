@@ -86,3 +86,24 @@ query I
 SELECT id FROM ducklake.test
 ----
 1001
+
+# the joined rows alternate between three files and exceed what a thread buffers
+statement ok
+CREATE TABLE ducklake.alternating (id BIGINT)
+
+loop i 0 3
+
+statement ok
+INSERT INTO ducklake.alternating SELECT range * 3 + {i} FROM range(200000)
+
+endloop
+
+query I
+UPDATE ducklake.alternating SET id = keys.id + 1 FROM range(2000000) keys(id) WHERE alternating.id = keys.id AND keys.id % 4 = 0
+----
+150000
+
+query II
+SELECT COUNT(*), COUNT(*) FILTER (id % 4 = 0) FROM ducklake.alternating
+----
+600000	0
