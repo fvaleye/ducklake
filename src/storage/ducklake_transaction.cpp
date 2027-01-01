@@ -242,8 +242,6 @@ void LocalTableChanges::AppendFiles(TableIndex table_id, vector<DuckLakeDataFile
 		// If empty, just move the entire vector
 		table_changes.new_data_files = std::move(files);
 	} else {
-		// Reserve to avoid reallocations during insertion
-		table_changes.new_data_files.reserve(table_changes.new_data_files.size() + files.size());
 		// Use move_iterator for efficient batch move
 		table_changes.new_data_files.insert(table_changes.new_data_files.end(), std::make_move_iterator(files.begin()),
 		                                    std::make_move_iterator(files.end()));

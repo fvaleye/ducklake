@@ -1,0 +1,31 @@
+# name: benchmark/micro/write/insert_files_one_transaction.benchmark
+# description: Append 4096 files to one table inside one transaction, excluding the commit
+# group: [write]
+
+name Insert Files In One Transaction
+group micro
+subgroup write
+
+require ducklake
+
+require parquet
+
+argument lake insert_files_one_transaction
+
+argument work insert_files_one_transaction_work
+
+include benchmark/micro/fixtures/metadata_commit.benchmark.in
+
+run
+BEGIN;
+@for i in range(4096)
+INSERT INTO lake.t (p, a) VALUES (0, @{i});
+@end
+
+cleanup
+@rollback ${lake}_pristine TO ${work}
+
+result_query III
+SELECT count(*), count(DISTINCT filename), sum(a) FROM lake.t
+----
+4096	4096	8386560
